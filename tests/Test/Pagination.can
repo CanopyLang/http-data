@@ -1,0 +1,259 @@
+module Test.Pagination exposing (main, tests)
+
+import Basics exposing (..)
+import Data.Pagination as Pagination exposing (PaginatedQuery(..), InfiniteQuery(..), Page, CursorPage)
+import Expect
+import Maybe exposing (Maybe(..))
+import Test exposing (..)
+
+
+main : Test
+main =
+    tests
+
+
+tests : Test
+tests =
+    describe "Data.Pagination"
+        [ paginatedTests
+        , infiniteTests
+        ]
+
+
+paginatedTests : Test
+paginatedTests =
+    describe "PaginatedQuery"
+        [ test "paginated starts at page 1" <|
+            \() ->
+                Pagination.currentPage (makePaginated 20)
+                    |> Expect.equal 1
+        , test "paginated has correct page size" <|
+            \() ->
+                Pagination.pageSize (makePaginated 20)
+                    |> Expect.equal 20
+        , test "initPage sets page" <|
+            \() ->
+                makePaginated 20
+                    |> Pagination.initPage 3
+                    |> Pagination.currentPage
+                    |> Expect.equal 3
+        , test "initPage clamps to 1" <|
+            \() ->
+                makePaginated 20
+                    |> Pagination.initPage 0
+                    |> Pagination.currentPage
+                    |> Expect.equal 1
+        , test "initPage negative clamps to 1" <|
+            \() ->
+                makePaginated 20
+                    |> Pagination.initPage -5
+                    |> Pagination.currentPage
+                    |> Expect.equal 1
+        , test "goToPage changes page" <|
+            \() ->
+                makePaginated 20
+                    |> Pagination.goToPage 5
+                    |> Pagination.currentPage
+                    |> Expect.equal 5
+        , test "goToPage clamps to 1" <|
+            \() ->
+                makePaginated 20
+                    |> Pagination.goToPage 0
+                    |> Pagination.currentPage
+                    |> Expect.equal 1
+        , test "nextPage increments" <|
+            \() ->
+                makePaginated 20
+                    |> Pagination.nextPage
+                    |> Pagination.currentPage
+                    |> Expect.equal 2
+        , test "previousPage from 1 stays at 1" <|
+            \() ->
+                makePaginated 20
+                    |> Pagination.previousPage
+                    |> Pagination.currentPage
+                    |> Expect.equal 1
+        , test "previousPage from 3 goes to 2" <|
+            \() ->
+                makePaginated 20
+                    |> Pagination.initPage 3
+                    |> Pagination.previousPage
+                    |> Pagination.currentPage
+                    |> Expect.equal 2
+        , test "hasNextPage true when current < total" <|
+            \() ->
+                Pagination.hasNextPage { totalPages = 5 } (makePaginated 20)
+                    |> Expect.equal True
+        , test "hasNextPage false when current == total" <|
+            \() ->
+                Pagination.hasNextPage { totalPages = 1 } (makePaginated 20)
+                    |> Expect.equal False
+        , test "hasNextPage false when current > total" <|
+            \() ->
+                let
+                    pq =
+                        makePaginated 20 |> Pagination.goToPage 6
+                in
+                Pagination.hasNextPage { totalPages = 5 } pq
+                    |> Expect.equal False
+        , test "hasPreviousPage false on page 1" <|
+            \() ->
+                Pagination.hasPreviousPage (makePaginated 20)
+                    |> Expect.equal False
+        , test "hasPreviousPage true on page 2" <|
+            \() ->
+                makePaginated 20
+                    |> Pagination.initPage 2
+                    |> Pagination.hasPreviousPage
+                    |> Expect.equal True
+        , test "queryKeyForPage generates correct key" <|
+            \() ->
+                Pagination.queryKeyForPage (makePaginated 20) 3
+                    |> Expect.equal [ "users", "page", "3", "size", "20" ]
+        , test "queryKeyForPage page 1" <|
+            \() ->
+                Pagination.queryKeyForPage (makePaginated 10) 1
+                    |> Expect.equal [ "users", "page", "1", "size", "10" ]
+        , test "paginatedCurrentPage matches currentPage" <|
+            \() ->
+                let
+                    pq =
+                        makePaginated 20 |> Pagination.initPage 4
+                in
+                Pagination.paginatedCurrentPage pq
+                    |> Expect.equal (Pagination.currentPage pq)
+        , test "paginatedPageSize matches pageSize" <|
+            \() ->
+                Pagination.paginatedPageSize (makePaginated 25)
+                    |> Expect.equal 25
+        ]
+
+
+infiniteTests : Test
+infiniteTests =
+    describe "InfiniteQuery"
+        [ test "infinite starts with no pages" <|
+            \() ->
+                Pagination.allLoadedItems (makeInfinite)
+                    |> List.length
+                    |> Expect.equal 0
+        , test "infinite canFetchMore initially" <|
+            \() ->
+                Pagination.canFetchMore makeInfinite
+                    |> Expect.equal True
+        , test "infinite is not fetching initially" <|
+            \() ->
+                Pagination.isFetchingMore makeInfinite
+                    |> Expect.equal False
+        , test "startFetchingMore sets fetching" <|
+            \() ->
+                makeInfinite
+                    |> Pagination.startFetchingMore
+                    |> Pagination.isFetchingMore
+                    |> Expect.equal True
+        , test "canFetchMore false while fetching" <|
+            \() ->
+                makeInfinite
+                    |> Pagination.startFetchingMore
+                    |> Pagination.canFetchMore
+                    |> Expect.equal False
+        , test "addInfinitePage adds items" <|
+            \() ->
+                makeInfinite
+                    |> Pagination.addInfinitePage (makeCursorPage [ "a", "b" ] (Just "c1") True)
+                    |> Pagination.allLoadedItems
+                    |> Expect.equal [ "a", "b" ]
+        , test "addInfinitePage updates cursor" <|
+            \() ->
+                makeInfinite
+                    |> Pagination.addInfinitePage (makeCursorPage [ "a" ] (Just "c1") True)
+                    |> Pagination.infiniteNextCursor
+                    |> Expect.equal (Just "c1")
+        , test "addInfinitePage updates hasMore" <|
+            \() ->
+                makeInfinite
+                    |> Pagination.addInfinitePage (makeCursorPage [ "a" ] Nothing False)
+                    |> Pagination.infiniteHasMore
+                    |> Expect.equal False
+        , test "addInfinitePage clears fetching" <|
+            \() ->
+                makeInfinite
+                    |> Pagination.startFetchingMore
+                    |> Pagination.addInfinitePage (makeCursorPage [ "a" ] Nothing True)
+                    |> Pagination.isFetchingMore
+                    |> Expect.equal False
+        , test "multiple pages accumulate items" <|
+            \() ->
+                makeInfinite
+                    |> Pagination.addInfinitePage (makeCursorPage [ "a", "b" ] (Just "c1") True)
+                    |> Pagination.addInfinitePage (makeCursorPage [ "c", "d" ] (Just "c2") True)
+                    |> Pagination.allLoadedItems
+                    |> Expect.equal [ "a", "b", "c", "d" ]
+        , test "canFetchMore false when no more data" <|
+            \() ->
+                makeInfinite
+                    |> Pagination.addInfinitePage (makeCursorPage [ "a" ] Nothing False)
+                    |> Pagination.canFetchMore
+                    |> Expect.equal False
+        , test "resetInfinite clears all pages" <|
+            \() ->
+                makeInfinite
+                    |> Pagination.addInfinitePage (makeCursorPage [ "a", "b" ] (Just "c1") True)
+                    |> Pagination.resetInfinite
+                    |> Pagination.allLoadedItems
+                    |> List.length
+                    |> Expect.equal 0
+        , test "resetInfinite restores canFetchMore" <|
+            \() ->
+                makeInfinite
+                    |> Pagination.addInfinitePage (makeCursorPage [ "a" ] Nothing False)
+                    |> Pagination.resetInfinite
+                    |> Pagination.canFetchMore
+                    |> Expect.equal True
+        , test "resetInfinite clears cursor" <|
+            \() ->
+                makeInfinite
+                    |> Pagination.addInfinitePage (makeCursorPage [ "a" ] (Just "c1") True)
+                    |> Pagination.resetInfinite
+                    |> Pagination.infiniteNextCursor
+                    |> Expect.equal Nothing
+        , test "resetInfinite clears fetching" <|
+            \() ->
+                makeInfinite
+                    |> Pagination.startFetchingMore
+                    |> Pagination.resetInfinite
+                    |> Pagination.isFetchingMore
+                    |> Expect.equal False
+        , test "infinitePages returns page list" <|
+            \() ->
+                makeInfinite
+                    |> Pagination.addInfinitePage (makeCursorPage [ "a" ] (Just "c1") True)
+                    |> Pagination.addInfinitePage (makeCursorPage [ "b" ] Nothing False)
+                    |> Pagination.infinitePages
+                    |> List.length
+                    |> Expect.equal 2
+        ]
+
+
+-- Helpers
+
+
+makePaginated : Int -> PaginatedQuery
+makePaginated size =
+    Pagination.paginated
+        { keyPrefix = [ "users" ]
+        , pageSize = size
+        }
+
+
+makeInfinite : InfiniteQuery String String
+makeInfinite =
+    Pagination.infinite { keyPrefix = [ "feed" ] }
+
+
+makeCursorPage : List a -> Maybe cursor -> Bool -> CursorPage a cursor
+makeCursorPage items cursor hasMore =
+    { items = items
+    , nextCursor = cursor
+    , hasMore = hasMore
+    }

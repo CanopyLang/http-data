@@ -1,0 +1,1184 @@
+module Test.Data exposing (main, tests)
+
+import Basics exposing (..)
+import Data exposing (Cache(..), CacheInternal, Msg(..))
+import Data.Mutation as Mutation exposing (CacheUpdate(..), MutationConfig(..), MutationId(..), MutationState(..))
+import Data.Query as Query exposing (FetchStatus(..), QueryKey(..), RetryConfig(..))
+import Data.RemoteData as RD exposing (RemoteData(..))
+import Dict
+import Expect
+import Json.Decode as Decode
+import Json.Encode as Encode
+import Maybe exposing (Maybe(..))
+import Task
+import Test exposing (..)
+
+
+main : Test
+main =
+    tests
+
+
+tests : Test
+tests =
+    describe "Data"
+        [ cacheTests
+        , getTests
+        , updateTests
+        , invalidateTests
+        , releaseTests
+        , mutationTests
+        , prefixMatchTests
+        , fetchTests
+        , refetchTests
+        , prefetchTests
+        , isFetchingTests
+        , isStaleTests
+        , lastFetchedAtTests
+        , getRemoteDataTests
+        ]
+
+
+cacheTests : Test
+cacheTests =
+    describe "Cache"
+        [ test "initCache has no entries" <|
+            \() ->
+                Data.cacheEntries Data.initCache
+                    |> Dict.size
+                    |> Expect.equal 0
+        , test "initCache has no mutations" <|
+            \() ->
+                Data.mutationEntries Data.initCache
+                    |> Dict.size
+                    |> Expect.equal 0
+        , test "setQueryData adds entry" <|
+            \() ->
+                Data.setQueryData (Query.queryKey [ "test" ]) (Encode.string "value") 1000 Data.initCache
+                    |> Data.cacheEntries
+                    |> Dict.size
+                    |> Expect.equal 1
+        , test "setQueryData can be retrieved with get" <|
+            \() ->
+                Data.setQueryData (Query.queryKey [ "test" ]) (Encode.string "hello") 1000 Data.initCache
+                    |> Data.get (Query.queryKey [ "test" ]) Decode.string
+                    |> RD.withDefault "none"
+                    |> Expect.equal "hello"
+        , test "setQueryData updates existing entry" <|
+            \() ->
+                Data.initCache
+                    |> Data.setQueryData (Query.queryKey [ "test" ]) (Encode.string "first") 1000
+                    |> Data.setQueryData (Query.queryKey [ "test" ]) (Encode.string "second") 2000
+                    |> Data.get (Query.queryKey [ "test" ]) Decode.string
+                    |> RD.withDefault "none"
+                    |> Expect.equal "second"
+        , test "removeQuery removes entry" <|
+            \() ->
+                Data.initCache
+                    |> Data.setQueryData (Query.queryKey [ "test" ]) (Encode.string "value") 1000
+                    |> Data.removeQuery (Query.queryKey [ "test" ])
+                    |> Data.cacheEntries
+                    |> Dict.size
+                    |> Expect.equal 0
+        , test "setQueryData on new key sets Fetched status" <|
+            \() ->
+                let
+                    cache =
+                        Data.setQueryData (Query.queryKey [ "new" ]) (Encode.int 1) 500 Data.initCache
+
+                    entry =
+                        Dict.get [ "new" ] (Data.cacheEntries cache)
+                in
+                case entry of
+                    Just e ->
+                        isFetchStatusFetched e.status
+                            |> Expect.equal True
+
+                    Nothing ->
+                        Expect.fail "Entry should exist"
+        , test "setQueryData updates lastFetchedAt on existing" <|
+            \() ->
+                Data.initCache
+                    |> Data.setQueryData (Query.queryKey [ "x" ]) (Encode.int 1) 100
+                    |> Data.setQueryData (Query.queryKey [ "x" ]) (Encode.int 2) 200
+                    |> Data.lastFetchedAt (Query.queryKey [ "x" ])
+                    |> Expect.equal (Just 200)
+        , test "setQueryData resets retryCount on existing" <|
+            \() ->
+                let
+                    cache =
+                        Data.initCache
+                            |> Data.setQueryData (Query.queryKey [ "x" ]) (Encode.int 1) 100
+
+                    entry =
+                        Dict.get [ "x" ] (Data.cacheEntries cache)
+                in
+                case entry of
+                    Just e ->
+                        e.retryCount |> Expect.equal 0
+
+                    Nothing ->
+                        Expect.fail "Entry should exist"
+        ]
+
+
+getTests : Test
+getTests =
+    describe "get"
+        [ test "missing key returns NotAsked" <|
+            \() ->
+                Data.get (Query.queryKey [ "missing" ]) Decode.string Data.initCache
+                    |> RD.isNotAsked
+                    |> Expect.equal True
+        , test "set data returns Success" <|
+            \() ->
+                Data.setQueryData (Query.queryKey [ "x" ]) (Encode.int 42) 1000 Data.initCache
+                    |> Data.get (Query.queryKey [ "x" ]) Decode.int
+                    |> RD.withDefault 0
+                    |> Expect.equal 42
+        , test "decoder mismatch returns Failure" <|
+            \() ->
+                Data.setQueryData (Query.queryKey [ "x" ]) (Encode.string "hi") 1000 Data.initCache
+                    |> Data.get (Query.queryKey [ "x" ]) Decode.int
+                    |> RD.isFailure
+                    |> Expect.equal True
+        , test "complex decoder works" <|
+            \() ->
+                let
+                    value =
+                        Encode.object [ ( "name", Encode.string "Alice" ), ( "age", Encode.int 30 ) ]
+
+                    decoder =
+                        Decode.field "name" Decode.string
+                in
+                Data.setQueryData (Query.queryKey [ "user" ]) value 1000 Data.initCache
+                    |> Data.get (Query.queryKey [ "user" ]) decoder
+                    |> RD.withDefault ""
+                    |> Expect.equal "Alice"
+        ]
+
+
+getRemoteDataTests : Test
+getRemoteDataTests =
+    describe "getRemoteData (via get with different statuses)"
+        [ test "NotFetched status with no data returns NotAsked" <|
+            \() ->
+                let
+                    cache =
+                        injectEntry [ "nf" ] { status = NotFetched, data = Nothing, lastFetchedAt = Nothing } Data.initCache
+                in
+                Data.get (Query.queryKey [ "nf" ]) Decode.string cache
+                    |> RD.isNotAsked
+                    |> Expect.equal True
+        , test "Fetching status with no data returns Loading" <|
+            \() ->
+                let
+                    cache =
+                        injectEntry [ "fe" ] { status = Fetching, data = Nothing, lastFetchedAt = Nothing } Data.initCache
+                in
+                Data.get (Query.queryKey [ "fe" ]) Decode.string cache
+                    |> RD.isLoading
+                    |> Expect.equal True
+        , test "Fetching status with data returns Reloading" <|
+            \() ->
+                let
+                    cache =
+                        injectEntry [ "fr" ] { status = Fetching, data = Just (Encode.string "old"), lastFetchedAt = Just 100 } Data.initCache
+                in
+                Data.get (Query.queryKey [ "fr" ]) Decode.string cache
+                    |> RD.hasData
+                    |> Expect.equal True
+        , test "Fetching with data is loading" <|
+            \() ->
+                let
+                    cache =
+                        injectEntry [ "fr2" ] { status = Fetching, data = Just (Encode.string "old"), lastFetchedAt = Just 100 } Data.initCache
+                in
+                Data.get (Query.queryKey [ "fr2" ]) Decode.string cache
+                    |> RD.isLoading
+                    |> Expect.equal True
+        , test "Fetched status with no data returns NotAsked" <|
+            \() ->
+                let
+                    cache =
+                        injectEntry [ "fn" ] { status = Fetched, data = Nothing, lastFetchedAt = Just 100 } Data.initCache
+                in
+                Data.get (Query.queryKey [ "fn" ]) Decode.string cache
+                    |> RD.isNotAsked
+                    |> Expect.equal True
+        , test "Failed status with no data returns Failure" <|
+            \() ->
+                let
+                    cache =
+                        injectEntry [ "ff" ] { status = Failed, data = Nothing, lastFetchedAt = Nothing } Data.initCache
+                in
+                Data.get (Query.queryKey [ "ff" ]) Decode.string cache
+                    |> RD.isFailure
+                    |> Expect.equal True
+        , test "Failed status with data returns Success" <|
+            \() ->
+                let
+                    cache =
+                        injectEntry [ "fsd" ] { status = Failed, data = Just (Encode.string "cached"), lastFetchedAt = Just 100 } Data.initCache
+                in
+                Data.get (Query.queryKey [ "fsd" ]) Decode.string cache
+                    |> RD.withDefault "none"
+                    |> Expect.equal "cached"
+        , test "Fetching with bad decode returns Failure" <|
+            \() ->
+                let
+                    cache =
+                        injectEntry [ "bd" ] { status = Fetching, data = Just (Encode.string "not-int"), lastFetchedAt = Just 100 } Data.initCache
+                in
+                Data.get (Query.queryKey [ "bd" ]) Decode.int cache
+                    |> RD.isFailure
+                    |> Expect.equal True
+        , test "Fetched with bad decode returns Failure" <|
+            \() ->
+                let
+                    cache =
+                        injectEntry [ "bd2" ] { status = Fetched, data = Just (Encode.string "not-int"), lastFetchedAt = Just 100 } Data.initCache
+                in
+                Data.get (Query.queryKey [ "bd2" ]) Decode.int cache
+                    |> RD.isFailure
+                    |> Expect.equal True
+        ]
+
+
+fetchTests : Test
+fetchTests =
+    describe "fetch"
+        [ test "fetch on empty cache creates entry" <|
+            \() ->
+                let
+                    ( cache, _ ) =
+                        Data.fetch (Query.queryKey [ "new" ]) Query.query (Task.succeed Encode.null) Decode.value Data.initCache
+                in
+                Data.cacheEntries cache
+                    |> Dict.size
+                    |> Expect.equal 1
+        , test "fetch sets Fetching status" <|
+            \() ->
+                let
+                    ( cache, _ ) =
+                        Data.fetch (Query.queryKey [ "new" ]) Query.query (Task.succeed Encode.null) Decode.value Data.initCache
+
+                    entry =
+                        Dict.get [ "new" ] (Data.cacheEntries cache)
+                in
+                case entry of
+                    Just e ->
+                        isFetchStatusFetching e.status
+                            |> Expect.equal True
+
+                    Nothing ->
+                        Expect.fail "Entry should exist"
+        , test "fetch increments subscribers on existing Fetching entry" <|
+            \() ->
+                let
+                    ( cache1, _ ) =
+                        Data.fetch (Query.queryKey [ "x" ]) Query.query (Task.succeed Encode.null) Decode.value Data.initCache
+
+                    ( cache2, _ ) =
+                        Data.fetch (Query.queryKey [ "x" ]) Query.query (Task.succeed Encode.null) Decode.value cache1
+
+                    entry =
+                        Dict.get [ "x" ] (Data.cacheEntries cache2)
+                in
+                case entry of
+                    Just e ->
+                        e.subscribers |> Expect.equal 2
+
+                    Nothing ->
+                        Expect.fail "Entry should exist"
+        , test "fetch on existing Fetched entry increments subscribers" <|
+            \() ->
+                let
+                    cache1 =
+                        Data.setQueryData (Query.queryKey [ "y" ]) (Encode.int 1) 100 Data.initCache
+
+                    ( cache2, _ ) =
+                        Data.fetch (Query.queryKey [ "y" ]) Query.query (Task.succeed Encode.null) Decode.value cache1
+
+                    entry =
+                        Dict.get [ "y" ] (Data.cacheEntries cache2)
+                in
+                case entry of
+                    Just e ->
+                        e.subscribers |> Expect.equal 1
+
+                    Nothing ->
+                        Expect.fail "Entry should exist"
+        , test "fetch on Failed entry re-fetches" <|
+            \() ->
+                let
+                    cache1 =
+                        injectEntry [ "f" ] { status = Failed, data = Nothing, lastFetchedAt = Nothing } Data.initCache
+
+                    ( cache2, _ ) =
+                        Data.fetch (Query.queryKey [ "f" ]) Query.query (Task.succeed Encode.null) Decode.value cache1
+
+                    entry =
+                        Dict.get [ "f" ] (Data.cacheEntries cache2)
+                in
+                case entry of
+                    Just e ->
+                        isFetchStatusFetching e.status
+                            |> Expect.equal True
+
+                    Nothing ->
+                        Expect.fail "Entry should exist"
+        , test "fetch on NotFetched entry starts fetch" <|
+            \() ->
+                let
+                    cache1 =
+                        injectEntry [ "nf" ] { status = NotFetched, data = Nothing, lastFetchedAt = Nothing } Data.initCache
+
+                    ( cache2, _ ) =
+                        Data.fetch (Query.queryKey [ "nf" ]) Query.query (Task.succeed Encode.null) Decode.value cache1
+
+                    entry =
+                        Dict.get [ "nf" ] (Data.cacheEntries cache2)
+                in
+                case entry of
+                    Just e ->
+                        isFetchStatusFetching e.status
+                            |> Expect.equal True
+
+                    Nothing ->
+                        Expect.fail "Entry should exist"
+        ]
+
+
+refetchTests : Test
+refetchTests =
+    describe "refetch"
+        [ test "refetch on missing key is no-op" <|
+            \() ->
+                let
+                    ( cache, _ ) =
+                        Data.refetch (Query.queryKey [ "missing" ]) (Task.succeed Encode.null) Data.initCache
+                in
+                Data.cacheEntries cache
+                    |> Dict.size
+                    |> Expect.equal 0
+        , test "refetch on existing entry sets Fetching" <|
+            \() ->
+                let
+                    cache1 =
+                        Data.setQueryData (Query.queryKey [ "x" ]) (Encode.int 1) 100 Data.initCache
+
+                    ( cache2, _ ) =
+                        Data.refetch (Query.queryKey [ "x" ]) (Task.succeed Encode.null) cache1
+
+                    entry =
+                        Dict.get [ "x" ] (Data.cacheEntries cache2)
+                in
+                case entry of
+                    Just e ->
+                        isFetchStatusFetching e.status
+                            |> Expect.equal True
+
+                    Nothing ->
+                        Expect.fail "Entry should exist"
+        ]
+
+
+prefetchTests : Test
+prefetchTests =
+    describe "prefetch"
+        [ test "prefetch on empty cache creates entry" <|
+            \() ->
+                let
+                    ( cache, _ ) =
+                        Data.prefetch (Query.queryKey [ "p" ]) Query.query (Task.succeed Encode.null) Data.initCache
+                in
+                Data.cacheEntries cache
+                    |> Dict.size
+                    |> Expect.equal 1
+        , test "prefetch sets 0 subscribers" <|
+            \() ->
+                let
+                    ( cache, _ ) =
+                        Data.prefetch (Query.queryKey [ "p" ]) Query.query (Task.succeed Encode.null) Data.initCache
+
+                    entry =
+                        Dict.get [ "p" ] (Data.cacheEntries cache)
+                in
+                case entry of
+                    Just e ->
+                        e.subscribers |> Expect.equal 0
+
+                    Nothing ->
+                        Expect.fail "Entry should exist"
+        , test "prefetch on Fetching entry is no-op" <|
+            \() ->
+                let
+                    cache1 =
+                        injectEntry [ "pf" ] { status = Fetching, data = Nothing, lastFetchedAt = Nothing } Data.initCache
+
+                    ( cache2, _ ) =
+                        Data.prefetch (Query.queryKey [ "pf" ]) Query.query (Task.succeed Encode.null) cache1
+                in
+                Data.cacheEntries cache2
+                    |> Dict.size
+                    |> Expect.equal 1
+        , test "prefetch on Fetched entry is no-op" <|
+            \() ->
+                let
+                    cache1 =
+                        Data.setQueryData (Query.queryKey [ "pf2" ]) (Encode.int 1) 100 Data.initCache
+
+                    ( cache2, _ ) =
+                        Data.prefetch (Query.queryKey [ "pf2" ]) Query.query (Task.succeed Encode.null) cache1
+
+                    entry =
+                        Dict.get [ "pf2" ] (Data.cacheEntries cache2)
+                in
+                case entry of
+                    Just e ->
+                        isFetchStatusFetched e.status
+                            |> Expect.equal True
+
+                    Nothing ->
+                        Expect.fail "Entry should exist"
+        , test "prefetch on Failed entry re-fetches" <|
+            \() ->
+                let
+                    cache1 =
+                        injectEntry [ "pff" ] { status = Failed, data = Nothing, lastFetchedAt = Nothing } Data.initCache
+
+                    ( cache2, _ ) =
+                        Data.prefetch (Query.queryKey [ "pff" ]) Query.query (Task.succeed Encode.null) cache1
+
+                    entry =
+                        Dict.get [ "pff" ] (Data.cacheEntries cache2)
+                in
+                case entry of
+                    Just e ->
+                        isFetchStatusFetching e.status
+                            |> Expect.equal True
+
+                    Nothing ->
+                        Expect.fail "Entry should exist"
+        ]
+
+
+isFetchingTests : Test
+isFetchingTests =
+    describe "isFetching"
+        [ test "missing key is not fetching" <|
+            \() ->
+                Data.isFetching (Query.queryKey [ "missing" ]) Data.initCache
+                    |> Expect.equal False
+        , test "Fetched entry is not fetching" <|
+            \() ->
+                Data.setQueryData (Query.queryKey [ "x" ]) (Encode.int 1) 100 Data.initCache
+                    |> Data.isFetching (Query.queryKey [ "x" ])
+                    |> Expect.equal False
+        , test "Fetching entry is fetching" <|
+            \() ->
+                let
+                    ( cache, _ ) =
+                        Data.fetch (Query.queryKey [ "x" ]) Query.query (Task.succeed Encode.null) Decode.value Data.initCache
+                in
+                Data.isFetching (Query.queryKey [ "x" ]) cache
+                    |> Expect.equal True
+        , test "NotFetched is not fetching" <|
+            \() ->
+                injectEntry [ "nf" ] { status = NotFetched, data = Nothing, lastFetchedAt = Nothing } Data.initCache
+                    |> Data.isFetching (Query.queryKey [ "nf" ])
+                    |> Expect.equal False
+        , test "Failed is not fetching" <|
+            \() ->
+                injectEntry [ "fl" ] { status = Failed, data = Nothing, lastFetchedAt = Nothing } Data.initCache
+                    |> Data.isFetching (Query.queryKey [ "fl" ])
+                    |> Expect.equal False
+        ]
+
+
+isStaleTests : Test
+isStaleTests =
+    describe "isStale"
+        [ test "missing key is stale" <|
+            \() ->
+                Data.isStale (Query.queryKey [ "missing" ]) 1000 Data.initCache
+                    |> Expect.equal True
+        , test "recently set data is not stale" <|
+            \() ->
+                Data.setQueryData (Query.queryKey [ "x" ]) (Encode.int 1) 1000 Data.initCache
+                    |> Data.isStale (Query.queryKey [ "x" ]) 1000
+                    |> Expect.equal False
+        ]
+
+
+lastFetchedAtTests : Test
+lastFetchedAtTests =
+    describe "lastFetchedAt"
+        [ test "missing key returns Nothing" <|
+            \() ->
+                Data.lastFetchedAt (Query.queryKey [ "missing" ]) Data.initCache
+                    |> Expect.equal Nothing
+        , test "set data records timestamp" <|
+            \() ->
+                Data.setQueryData (Query.queryKey [ "x" ]) (Encode.int 1) 5000 Data.initCache
+                    |> Data.lastFetchedAt (Query.queryKey [ "x" ])
+                    |> Expect.equal (Just 5000)
+        ]
+
+
+updateTests : Test
+updateTests =
+    describe "update"
+        [ test "FetchSucceeded stores data" <|
+            \() ->
+                let
+                    cache =
+                        Data.setQueryData (Query.queryKey [ "x" ]) (Encode.int 1) 100 Data.initCache
+
+                    ( updatedCache, _ ) =
+                        Data.update (FetchSucceeded [ "x" ] (Encode.int 42) 2000) cache
+                in
+                Data.get (Query.queryKey [ "x" ]) Decode.int updatedCache
+                    |> RD.withDefault 0
+                    |> Expect.equal 42
+        , test "FetchSucceeded updates lastFetchedAt" <|
+            \() ->
+                let
+                    cache =
+                        Data.setQueryData (Query.queryKey [ "x" ]) (Encode.int 1) 100 Data.initCache
+
+                    ( updatedCache, _ ) =
+                        Data.update (FetchSucceeded [ "x" ] (Encode.int 42) 5000) cache
+                in
+                Data.lastFetchedAt (Query.queryKey [ "x" ]) updatedCache
+                    |> Expect.equal (Just 5000)
+        , test "FetchSucceeded resets retryCount" <|
+            \() ->
+                let
+                    cache =
+                        injectEntry [ "rc" ] { status = Fetching, data = Nothing, lastFetchedAt = Nothing } Data.initCache
+
+                    ( updatedCache, _ ) =
+                        Data.update (FetchSucceeded [ "rc" ] (Encode.int 1) 1000) cache
+
+                    entry =
+                        Dict.get [ "rc" ] (Data.cacheEntries updatedCache)
+                in
+                case entry of
+                    Just e ->
+                        e.retryCount |> Expect.equal 0
+
+                    Nothing ->
+                        Expect.fail "Entry should exist"
+        , test "FetchSucceeded on missing key is no-op" <|
+            \() ->
+                let
+                    ( updatedCache, _ ) =
+                        Data.update (FetchSucceeded [ "missing" ] (Encode.int 1) 1000) Data.initCache
+                in
+                Data.cacheEntries updatedCache
+                    |> Dict.size
+                    |> Expect.equal 0
+        , test "FetchFailed on missing entry does nothing" <|
+            \() ->
+                let
+                    ( updatedCache, _ ) =
+                        Data.update (FetchFailed [ "missing" ] Encode.null) Data.initCache
+                in
+                Data.cacheEntries updatedCache
+                    |> Dict.size
+                    |> Expect.equal 0
+        , test "FetchFailed increments retryCount" <|
+            \() ->
+                let
+                    cache =
+                        injectEntry [ "rf" ] { status = Fetching, data = Nothing, lastFetchedAt = Nothing } Data.initCache
+
+                    ( updatedCache, _ ) =
+                        Data.update (FetchFailed [ "rf" ] Encode.null) cache
+
+                    entry =
+                        Dict.get [ "rf" ] (Data.cacheEntries updatedCache)
+                in
+                case entry of
+                    Just e ->
+                        e.retryCount |> Expect.equal 1
+
+                    Nothing ->
+                        Expect.fail "Entry should exist"
+        , test "FetchFailed sets status to Failed" <|
+            \() ->
+                let
+                    cache =
+                        injectEntry [ "fs" ] { status = Fetching, data = Nothing, lastFetchedAt = Nothing } Data.initCache
+
+                    ( updatedCache, _ ) =
+                        Data.update (FetchFailed [ "fs" ] Encode.null) cache
+
+                    entry =
+                        Dict.get [ "fs" ] (Data.cacheEntries updatedCache)
+                in
+                case entry of
+                    Just e ->
+                        isFetchStatusFailed e.status
+                            |> Expect.equal True
+
+                    Nothing ->
+                        Expect.fail "Entry should exist"
+        , test "GarbageCollect removes old unused entries" <|
+            \() ->
+                let
+                    cache =
+                        Data.setQueryData (Query.queryKey [ "old" ]) (Encode.int 1) 100 Data.initCache
+
+                    ( updatedCache, _ ) =
+                        Data.update (GarbageCollect 500000) cache
+                in
+                Data.cacheEntries updatedCache
+                    |> Dict.size
+                    |> Expect.equal 0
+        , test "GarbageCollect keeps recent entries" <|
+            \() ->
+                let
+                    cache =
+                        Data.setQueryData (Query.queryKey [ "fresh" ]) (Encode.int 1) 100 Data.initCache
+
+                    ( updatedCache, _ ) =
+                        Data.update (GarbageCollect 200) cache
+                in
+                Data.cacheEntries updatedCache
+                    |> Dict.size
+                    |> Expect.equal 1
+        , test "GarbageCollect keeps entries with subscribers" <|
+            \() ->
+                let
+                    ( cache1, _ ) =
+                        Data.fetch (Query.queryKey [ "subbed" ]) Query.query (Task.succeed Encode.null) Decode.value Data.initCache
+
+                    ( cache2, _ ) =
+                        Data.update (FetchSucceeded [ "subbed" ] (Encode.int 1) 100) cache1
+
+                    ( updatedCache, _ ) =
+                        Data.update (GarbageCollect 999999) cache2
+                in
+                Data.cacheEntries updatedCache
+                    |> Dict.size
+                    |> Expect.equal 1
+        , test "GarbageCollect removes entries with no lastFetchedAt and no subscribers" <|
+            \() ->
+                let
+                    cache =
+                        injectEntryWithSubscribers [ "nosub" ] { status = NotFetched, data = Nothing, lastFetchedAt = Nothing } 0 Data.initCache
+
+                    ( updatedCache, _ ) =
+                        Data.update (GarbageCollect 1000) cache
+                in
+                Data.cacheEntries updatedCache
+                    |> Dict.size
+                    |> Expect.equal 0
+        , test "NoOp does nothing" <|
+            \() ->
+                let
+                    ( updatedCache, _ ) =
+                        Data.update NoOp Data.initCache
+                in
+                Data.cacheEntries updatedCache
+                    |> Dict.size
+                    |> Expect.equal 0
+        , test "RetryQuery is no-op for now" <|
+            \() ->
+                let
+                    ( updatedCache, _ ) =
+                        Data.update (RetryQuery [ "x" ]) Data.initCache
+                in
+                Data.cacheEntries updatedCache
+                    |> Dict.size
+                    |> Expect.equal 0
+        , test "RefetchTick is no-op for now" <|
+            \() ->
+                let
+                    ( updatedCache, _ ) =
+                        Data.update (RefetchTick 1000) Data.initCache
+                in
+                Data.cacheEntries updatedCache
+                    |> Dict.size
+                    |> Expect.equal 0
+        ]
+
+
+invalidateTests : Test
+invalidateTests =
+    describe "invalidate"
+        [ test "invalidate clears lastFetchedAt for matching keys" <|
+            \() ->
+                Data.initCache
+                    |> Data.setQueryData (Query.queryKey [ "users", "1" ]) (Encode.int 1) 1000
+                    |> Data.setQueryData (Query.queryKey [ "users", "2" ]) (Encode.int 2) 1000
+                    |> Data.invalidate [ "users" ]
+                    |> Data.lastFetchedAt (Query.queryKey [ "users", "1" ])
+                    |> Expect.equal Nothing
+        , test "invalidate does not affect non-matching keys" <|
+            \() ->
+                Data.initCache
+                    |> Data.setQueryData (Query.queryKey [ "users", "1" ]) (Encode.int 1) 1000
+                    |> Data.setQueryData (Query.queryKey [ "posts", "1" ]) (Encode.int 2) 1000
+                    |> Data.invalidate [ "users" ]
+                    |> Data.lastFetchedAt (Query.queryKey [ "posts", "1" ])
+                    |> Expect.equal (Just 1000)
+        , test "invalidate with empty prefix clears all" <|
+            \() ->
+                Data.initCache
+                    |> Data.setQueryData (Query.queryKey [ "a" ]) (Encode.int 1) 1000
+                    |> Data.setQueryData (Query.queryKey [ "b" ]) (Encode.int 2) 1000
+                    |> Data.invalidate []
+                    |> Data.lastFetchedAt (Query.queryKey [ "a" ])
+                    |> Expect.equal Nothing
+        , test "invalidateExact only affects exact key" <|
+            \() ->
+                Data.initCache
+                    |> Data.setQueryData (Query.queryKey [ "users", "1" ]) (Encode.int 1) 1000
+                    |> Data.setQueryData (Query.queryKey [ "users", "2" ]) (Encode.int 2) 1000
+                    |> Data.invalidateExact (Query.queryKey [ "users", "1" ])
+                    |> Data.lastFetchedAt (Query.queryKey [ "users", "2" ])
+                    |> Expect.equal (Just 1000)
+        , test "invalidateExact clears target" <|
+            \() ->
+                Data.initCache
+                    |> Data.setQueryData (Query.queryKey [ "users", "1" ]) (Encode.int 1) 1000
+                    |> Data.invalidateExact (Query.queryKey [ "users", "1" ])
+                    |> Data.lastFetchedAt (Query.queryKey [ "users", "1" ])
+                    |> Expect.equal Nothing
+        , test "invalidateExact on missing key is no-op" <|
+            \() ->
+                Data.invalidateExact (Query.queryKey [ "missing" ]) Data.initCache
+                    |> Data.cacheEntries
+                    |> Dict.size
+                    |> Expect.equal 0
+        , test "isStale after invalidate" <|
+            \() ->
+                Data.initCache
+                    |> Data.setQueryData (Query.queryKey [ "x" ]) (Encode.int 1) 1000
+                    |> Data.invalidateExact (Query.queryKey [ "x" ])
+                    |> Data.isStale (Query.queryKey [ "x" ]) 1000
+                    |> Expect.equal True
+        ]
+
+
+releaseTests : Test
+releaseTests =
+    describe "release"
+        [ test "release decrements subscriber count" <|
+            \() ->
+                let
+                    cache =
+                        Data.setQueryData (Query.queryKey [ "x" ]) (Encode.int 1) 1000 Data.initCache
+
+                    released =
+                        Data.release (Query.queryKey [ "x" ]) cache
+
+                    entry =
+                        Dict.get [ "x" ] (Data.cacheEntries released)
+                in
+                case entry of
+                    Just e ->
+                        e.subscribers |> Expect.equal 0
+
+                    Nothing ->
+                        Expect.fail "Entry should exist"
+        , test "release on missing key is no-op" <|
+            \() ->
+                Data.release (Query.queryKey [ "missing" ]) Data.initCache
+                    |> Data.cacheEntries
+                    |> Dict.size
+                    |> Expect.equal 0
+        , test "subscriber count cannot go below 0" <|
+            \() ->
+                let
+                    cache =
+                        Data.setQueryData (Query.queryKey [ "x" ]) (Encode.int 1) 1000 Data.initCache
+
+                    released =
+                        cache
+                            |> Data.release (Query.queryKey [ "x" ])
+                            |> Data.release (Query.queryKey [ "x" ])
+                            |> Data.release (Query.queryKey [ "x" ])
+
+                    entry =
+                        Dict.get [ "x" ] (Data.cacheEntries released)
+                in
+                case entry of
+                    Just e ->
+                        e.subscribers |> Expect.equal 0
+
+                    Nothing ->
+                        Expect.fail "Entry should exist"
+        ]
+
+
+mutationTests : Test
+mutationTests =
+    describe "mutations"
+        [ test "getMutationState for unknown mutation is Idle" <|
+            \() ->
+                Data.getMutationState (MutationId "unknown") Data.initCache
+                    |> isMutationIdle
+                    |> Expect.equal True
+        , test "resetMutation removes entry" <|
+            \() ->
+                Data.resetMutation (MutationId "unknown") Data.initCache
+                    |> Data.mutationEntries
+                    |> Dict.size
+                    |> Expect.equal 0
+        , test "MutationSucceeded updates state" <|
+            \() ->
+                let
+                    cache =
+                        seedMutation "mut-0" Data.initCache
+
+                    ( updatedCache, _ ) =
+                        Data.update (MutationSucceeded "mut-0" (Encode.string "ok")) cache
+                in
+                Data.getMutationState (MutationId "mut-0") updatedCache
+                    |> isMutationSuccess
+                    |> Expect.equal True
+        , test "MutationFailed updates state" <|
+            \() ->
+                let
+                    cache =
+                        seedMutation "mut-1" Data.initCache
+
+                    ( updatedCache, _ ) =
+                        Data.update (MutationFailed "mut-1" (Encode.string "err")) cache
+                in
+                Data.getMutationState (MutationId "mut-1") updatedCache
+                    |> isMutationFailure
+                    |> Expect.equal True
+        , test "MutationSucceeded on unknown mutation is no-op" <|
+            \() ->
+                let
+                    ( updatedCache, _ ) =
+                        Data.update (MutationSucceeded "nope" Encode.null) Data.initCache
+                in
+                Data.mutationEntries updatedCache
+                    |> Dict.size
+                    |> Expect.equal 0
+        , test "MutationFailed on unknown mutation is no-op" <|
+            \() ->
+                let
+                    ( updatedCache, _ ) =
+                        Data.update (MutationFailed "nope" Encode.null) Data.initCache
+                in
+                Data.mutationEntries updatedCache
+                    |> Dict.size
+                    |> Expect.equal 0
+        , test "MutationSucceeded with onSuccess invalidates keys" <|
+            \() ->
+                let
+                    config =
+                        Mutation.mutation
+                            |> Mutation.onSuccess (\_ -> [ Mutation.invalidateMatching [ "users" ] ])
+
+                    cache =
+                        Data.initCache
+                            |> Data.setQueryData (Query.queryKey [ "users", "1" ]) (Encode.int 1) 1000
+                            |> seedMutationWithConfig "mut-2" config
+
+                    ( updatedCache, _ ) =
+                        Data.update (MutationSucceeded "mut-2" (Encode.string "ok")) cache
+                in
+                Data.lastFetchedAt (Query.queryKey [ "users", "1" ]) updatedCache
+                    |> Expect.equal Nothing
+        , test "MutationSucceeded with invalidateOnSuccess clears matching" <|
+            \() ->
+                let
+                    config =
+                        Mutation.mutation
+                            |> Mutation.invalidateOnSuccess [ "posts" ]
+
+                    cache =
+                        Data.initCache
+                            |> Data.setQueryData (Query.queryKey [ "posts", "list" ]) (Encode.int 1) 1000
+                            |> seedMutationWithConfig "mut-3" config
+
+                    ( updatedCache, _ ) =
+                        Data.update (MutationSucceeded "mut-3" Encode.null) cache
+                in
+                Data.lastFetchedAt (Query.queryKey [ "posts", "list" ]) updatedCache
+                    |> Expect.equal Nothing
+        , test "MutationFailed restores snapshot" <|
+            \() ->
+                let
+                    config =
+                        Mutation.mutation
+                            |> Mutation.optimistic (\_ -> [ Mutation.setData (Query.queryKey [ "x" ]) (Encode.int 999) ])
+
+                    cache =
+                        Data.initCache
+                            |> Data.setQueryData (Query.queryKey [ "x" ]) (Encode.int 42) 1000
+
+                    ( cacheWithMut, _, _ ) =
+                        Data.executeMutation config (Encode.int 1) (Task.succeed Encode.null) cache
+
+                    ( afterFail, _ ) =
+                        Data.update (MutationFailed "mut-0" Encode.null) cacheWithMut
+                in
+                Data.get (Query.queryKey [ "x" ]) Decode.int afterFail
+                    |> RD.withDefault 0
+                    |> Expect.equal 42
+        , test "MutationSucceeded with onSuccess setData" <|
+            \() ->
+                let
+                    config =
+                        Mutation.mutation
+                            |> Mutation.onSuccess (\v -> [ Mutation.setData (Query.queryKey [ "result" ]) v ])
+
+                    cache =
+                        Data.initCache
+                            |> Data.setQueryData (Query.queryKey [ "result" ]) (Encode.int 0) 100
+                            |> seedMutationWithConfig "mut-sd" config
+
+                    ( updatedCache, _ ) =
+                        Data.update (MutationSucceeded "mut-sd" (Encode.int 99)) cache
+                in
+                Data.get (Query.queryKey [ "result" ]) Decode.int updatedCache
+                    |> RD.withDefault 0
+                    |> Expect.equal 99
+        , test "MutationFailed with onError applies error updates" <|
+            \() ->
+                let
+                    config =
+                        Mutation.mutation
+                            |> Mutation.onError (\_ -> [ Mutation.invalidateMatching [ "data" ] ])
+
+                    cache =
+                        Data.initCache
+                            |> Data.setQueryData (Query.queryKey [ "data", "1" ]) (Encode.int 1) 1000
+                            |> seedMutationWithConfig "mut-oe" config
+
+                    ( updatedCache, _ ) =
+                        Data.update (MutationFailed "mut-oe" Encode.null) cache
+                in
+                Data.lastFetchedAt (Query.queryKey [ "data", "1" ]) updatedCache
+                    |> Expect.equal Nothing
+        , test "executeMutation creates mutation entry" <|
+            \() ->
+                let
+                    ( cache, mutId, _ ) =
+                        Data.executeMutation Mutation.mutation (Encode.int 1) (Task.succeed Encode.null) Data.initCache
+                in
+                Data.getMutationState mutId cache
+                    |> isMutationMutating
+                    |> Expect.equal True
+        , test "executeMutation increments id" <|
+            \() ->
+                let
+                    ( cache1, _, _ ) =
+                        Data.executeMutation Mutation.mutation (Encode.int 1) (Task.succeed Encode.null) Data.initCache
+
+                    ( cache2, mutId2, _ ) =
+                        Data.executeMutation Mutation.mutation (Encode.int 2) (Task.succeed Encode.null) cache1
+                in
+                Data.mutationEntries cache2
+                    |> Dict.size
+                    |> Expect.equal 2
+        , test "executeMutation with optimistic applies update" <|
+            \() ->
+                let
+                    config =
+                        Mutation.mutation
+                            |> Mutation.optimistic (\v -> [ Mutation.setData (Query.queryKey [ "opt" ]) v ])
+
+                    cache =
+                        Data.initCache
+                            |> Data.setQueryData (Query.queryKey [ "opt" ]) (Encode.int 0) 100
+
+                    ( updatedCache, _, _ ) =
+                        Data.executeMutation config (Encode.int 42) (Task.succeed Encode.null) cache
+                in
+                Data.get (Query.queryKey [ "opt" ]) Decode.int updatedCache
+                    |> RD.withDefault 0
+                    |> Expect.equal 42
+        , test "executeMutation without optimistic does not change data" <|
+            \() ->
+                let
+                    cache =
+                        Data.initCache
+                            |> Data.setQueryData (Query.queryKey [ "no-opt" ]) (Encode.int 7) 100
+
+                    ( updatedCache, _, _ ) =
+                        Data.executeMutation Mutation.mutation (Encode.int 1) (Task.succeed Encode.null) cache
+                in
+                Data.get (Query.queryKey [ "no-opt" ]) Decode.int updatedCache
+                    |> RD.withDefault 0
+                    |> Expect.equal 7
+        , test "resetMutation after execute clears entry" <|
+            \() ->
+                let
+                    ( cache, mutId, _ ) =
+                        Data.executeMutation Mutation.mutation (Encode.int 1) (Task.succeed Encode.null) Data.initCache
+                in
+                Data.resetMutation mutId cache
+                    |> Data.mutationEntries
+                    |> Dict.size
+                    |> Expect.equal 0
+        ]
+
+
+prefixMatchTests : Test
+prefixMatchTests =
+    describe "keyMatchesPrefix"
+        [ test "empty prefix matches everything" <|
+            \() ->
+                Data.keyMatchesPrefix [] [ "a", "b" ]
+                    |> Expect.equal True
+        , test "matching prefix" <|
+            \() ->
+                Data.keyMatchesPrefix [ "users" ] [ "users", "123" ]
+                    |> Expect.equal True
+        , test "non-matching prefix" <|
+            \() ->
+                Data.keyMatchesPrefix [ "users" ] [ "posts", "1" ]
+                    |> Expect.equal False
+        , test "exact match" <|
+            \() ->
+                Data.keyMatchesPrefix [ "users", "123" ] [ "users", "123" ]
+                    |> Expect.equal True
+        , test "prefix longer than key" <|
+            \() ->
+                Data.keyMatchesPrefix [ "users", "123", "posts" ] [ "users", "123" ]
+                    |> Expect.equal False
+        , test "empty key matches empty prefix" <|
+            \() ->
+                Data.keyMatchesPrefix [] []
+                    |> Expect.equal True
+        , test "non-empty prefix does not match empty key" <|
+            \() ->
+                Data.keyMatchesPrefix [ "x" ] []
+                    |> Expect.equal False
+        , test "multi-segment prefix match" <|
+            \() ->
+                Data.keyMatchesPrefix [ "users", "list" ] [ "users", "list", "page", "1" ]
+                    |> Expect.equal True
+        , test "partial segment mismatch" <|
+            \() ->
+                Data.keyMatchesPrefix [ "user" ] [ "users", "1" ]
+                    |> Expect.equal False
+        ]
+
+
+-- Helpers
+
+
+isMutationIdle : MutationState -> Bool
+isMutationIdle ms =
+    case ms of
+        Idle ->
+            True
+
+        _ ->
+            False
+
+
+isMutationSuccess : MutationState -> Bool
+isMutationSuccess ms =
+    case ms of
+        MutationSuccess _ ->
+            True
+
+        _ ->
+            False
+
+
+isMutationFailure : MutationState -> Bool
+isMutationFailure ms =
+    case ms of
+        MutationFailure _ ->
+            True
+
+        _ ->
+            False
+
+
+isMutationMutating : MutationState -> Bool
+isMutationMutating ms =
+    case ms of
+        Mutating ->
+            True
+
+        _ ->
+            False
+
+
+isFetchStatusFetching : FetchStatus -> Bool
+isFetchStatusFetching fs =
+    case fs of
+        Fetching ->
+            True
+
+        _ ->
+            False
+
+
+isFetchStatusFetched : FetchStatus -> Bool
+isFetchStatusFetched fs =
+    case fs of
+        Fetched ->
+            True
+
+        _ ->
+            False
+
+
+isFetchStatusFailed : FetchStatus -> Bool
+isFetchStatusFailed fs =
+    case fs of
+        Failed ->
+            True
+
+        _ ->
+            False
+
+
+seedMutation : String -> Cache -> Cache
+seedMutation id cache =
+    seedMutationWithConfig id Mutation.mutation cache
+
+
+seedMutationWithConfig : String -> MutationConfig -> Cache -> Cache
+seedMutationWithConfig id config cache =
+    case cache of
+        Cache internal ->
+            Cache
+                { internal
+                    | mutations =
+                        Dict.insert id (Mutation.emptyMutationEntry config) internal.mutations
+                }
+
+
+injectEntry : List String -> { status : FetchStatus, data : Maybe Decode.Value, lastFetchedAt : Maybe Float } -> Cache -> Cache
+injectEntry key info cache =
+    injectEntryWithSubscribers key info 1 cache
+
+
+injectEntryWithSubscribers : List String -> { status : FetchStatus, data : Maybe Decode.Value, lastFetchedAt : Maybe Float } -> Int -> Cache -> Cache
+injectEntryWithSubscribers key info subs cache =
+    case cache of
+        Cache internal ->
+            let
+                entry =
+                    { data = info.data
+                    , status = info.status
+                    , lastFetchedAt = info.lastFetchedAt
+                    , staleTimeMs = 0
+                    , gcTimeMs = 300000
+                    , retryCount = 0
+                    , retryConfig = Query.defaultRetry
+                    , subscribers = subs
+                    , windowFocus = True
+                    , reconnect = True
+                    , interval = Nothing
+                    , isEnabled = True
+                    }
+            in
+            Cache { internal | queries = Dict.insert key entry internal.queries }

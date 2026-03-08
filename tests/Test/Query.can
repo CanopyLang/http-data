@@ -1,0 +1,355 @@
+module Test.Query exposing (main, tests)
+
+import Basics exposing (..)
+import Data.Query as Query exposing (QueryKey(..), QueryConfig(..), RetryConfig(..), FetchStatus(..))
+import Expect
+import Maybe exposing (Maybe(..))
+import Test exposing (..)
+
+
+main : Test
+main =
+    tests
+
+
+tests : Test
+tests =
+    describe "Data.Query"
+        [ queryKeyTests
+        , queryConfigTests
+        , retryTests
+        , cacheEntryTests
+        , staleTests
+        ]
+
+
+queryKeyTests : Test
+queryKeyTests =
+    describe "QueryKey"
+        [ test "queryKey creates key from segments" <|
+            \() ->
+                Query.queryKeyToList (Query.queryKey [ "users", "123" ])
+                    |> Expect.equal [ "users", "123" ]
+        , test "empty key" <|
+            \() ->
+                Query.queryKeyToList (Query.queryKey [])
+                    |> Expect.equal []
+        , test "single segment" <|
+            \() ->
+                Query.queryKeyToList (Query.queryKey [ "posts" ])
+                    |> Expect.equal [ "posts" ]
+        ]
+
+
+queryConfigTests : Test
+queryConfigTests =
+    describe "QueryConfig"
+        [ test "default staleTime is 0" <|
+            \() ->
+                configStaleTime Query.query
+                    |> Expect.equal 0
+        , test "default gcTime is 300000" <|
+            \() ->
+                configGcTime Query.query
+                    |> Expect.equal 300000
+        , test "staleTime sets value" <|
+            \() ->
+                Query.query
+                    |> Query.staleTime 60000
+                    |> configStaleTime
+                    |> Expect.equal 60000
+        , test "gcTime sets value" <|
+            \() ->
+                Query.query
+                    |> Query.gcTime 600000
+                    |> configGcTime
+                    |> Expect.equal 600000
+        , test "refetchOnWindowFocus defaults to True" <|
+            \() ->
+                configWindowFocus Query.query
+                    |> Expect.equal True
+        , test "refetchOnWindowFocus can be disabled" <|
+            \() ->
+                Query.query
+                    |> Query.refetchOnWindowFocus False
+                    |> configWindowFocus
+                    |> Expect.equal False
+        , test "refetchOnReconnect defaults to True" <|
+            \() ->
+                configReconnect Query.query
+                    |> Expect.equal True
+        , test "refetchOnReconnect can be disabled" <|
+            \() ->
+                Query.query
+                    |> Query.refetchOnReconnect False
+                    |> configReconnect
+                    |> Expect.equal False
+        , test "refetchInterval defaults to Nothing" <|
+            \() ->
+                configInterval Query.query
+                    |> Expect.equal Nothing
+        , test "refetchInterval can be set" <|
+            \() ->
+                Query.query
+                    |> Query.refetchInterval 30000
+                    |> configInterval
+                    |> Expect.equal (Just 30000)
+        , test "enabled defaults to True" <|
+            \() ->
+                configEnabled Query.query
+                    |> Expect.equal True
+        , test "enabled can be disabled" <|
+            \() ->
+                Query.query
+                    |> Query.enabled False
+                    |> configEnabled
+                    |> Expect.equal False
+        , test "noRetry sets maxAttempts to 0" <|
+            \() ->
+                Query.query
+                    |> Query.noRetry
+                    |> configRetryMaxAttempts
+                    |> Expect.equal 0
+        , test "retry sets custom config" <|
+            \() ->
+                Query.query
+                    |> Query.retry (RetryConfig { maxAttempts = 5, baseDelay = 2000, maxDelay = 60000, backoffMultiplier = 3 })
+                    |> configRetryMaxAttempts
+                    |> Expect.equal 5
+        , test "pipeline chaining" <|
+            \() ->
+                Query.query
+                    |> Query.staleTime 60000
+                    |> Query.gcTime 600000
+                    |> Query.refetchOnWindowFocus False
+                    |> Query.enabled True
+                    |> configStaleTime
+                    |> Expect.equal 60000
+        ]
+
+
+retryTests : Test
+retryTests =
+    describe "RetryConfig"
+        [ test "defaultRetry maxAttempts" <|
+            \() ->
+                retryMaxAttempts Query.defaultRetry
+                    |> Expect.equal 3
+        , test "defaultRetry baseDelay" <|
+            \() ->
+                retryBaseDelay Query.defaultRetry
+                    |> Expect.equal 1000
+        , test "defaultRetry maxDelay" <|
+            \() ->
+                retryMaxDelay Query.defaultRetry
+                    |> Expect.equal 30000
+        , test "defaultRetry backoffMultiplier" <|
+            \() ->
+                retryBackoffMultiplier Query.defaultRetry
+                    |> Expect.equal 2
+        , test "nextRetryDelay attempt 0" <|
+            \() ->
+                Query.nextRetryDelay Query.defaultRetry 0
+                    |> Expect.equal 1000
+        , test "nextRetryDelay attempt 1" <|
+            \() ->
+                Query.nextRetryDelay Query.defaultRetry 1
+                    |> Expect.equal 2000
+        , test "nextRetryDelay attempt 2" <|
+            \() ->
+                Query.nextRetryDelay Query.defaultRetry 2
+                    |> Expect.equal 4000
+        , test "nextRetryDelay attempt 3" <|
+            \() ->
+                Query.nextRetryDelay Query.defaultRetry 3
+                    |> Expect.equal 8000
+        , test "nextRetryDelay caps at maxDelay" <|
+            \() ->
+                Query.nextRetryDelay Query.defaultRetry 10
+                    |> Expect.equal 30000
+        ]
+
+
+cacheEntryTests : Test
+cacheEntryTests =
+    describe "CacheEntry"
+        [ test "emptyCacheEntry has no data" <|
+            \() ->
+                let
+                    entry =
+                        Query.emptyCacheEntry Query.query
+                in
+                entry.data
+                    |> Expect.equal Nothing
+        , test "emptyCacheEntry has NotFetched status" <|
+            \() ->
+                let
+                    entry =
+                        Query.emptyCacheEntry Query.query
+                in
+                isFetchStatusNotFetched entry.status
+                    |> Expect.equal True
+        , test "emptyCacheEntry has 1 subscriber" <|
+            \() ->
+                let
+                    entry =
+                        Query.emptyCacheEntry Query.query
+                in
+                entry.subscribers
+                    |> Expect.equal 1
+        , test "emptyCacheEntry preserves staleTime" <|
+            \() ->
+                let
+                    entry =
+                        Query.emptyCacheEntry (Query.query |> Query.staleTime 60000)
+                in
+                entry.staleTimeMs
+                    |> Expect.equal 60000
+        , test "emptyCacheEntry preserves gcTime" <|
+            \() ->
+                let
+                    entry =
+                        Query.emptyCacheEntry (Query.query |> Query.gcTime 600000)
+                in
+                entry.gcTimeMs
+                    |> Expect.equal 600000
+        ]
+
+
+staleTests : Test
+staleTests =
+    describe "isStaleEntry"
+        [ test "entry with no lastFetchedAt is stale" <|
+            \() ->
+                let
+                    entry =
+                        Query.emptyCacheEntry Query.query
+                in
+                Query.isStaleEntry 1000 entry
+                    |> Expect.equal True
+        , test "recently fetched entry with zero staleTime is not stale" <|
+            \() ->
+                let
+                    base =
+                        Query.emptyCacheEntry Query.query
+
+                    entry =
+                        { base | lastFetchedAt = Just 1000 }
+                in
+                Query.isStaleEntry 1000 entry
+                    |> Expect.equal False
+        , test "entry within staleTime is fresh" <|
+            \() ->
+                let
+                    base =
+                        Query.emptyCacheEntry (Query.query |> Query.staleTime 60000)
+
+                    entry =
+                        { base | lastFetchedAt = Just 1000 }
+                in
+                Query.isStaleEntry 30000 entry
+                    |> Expect.equal False
+        , test "entry past staleTime is stale" <|
+            \() ->
+                let
+                    base =
+                        Query.emptyCacheEntry (Query.query |> Query.staleTime 60000)
+
+                    entry =
+                        { base | lastFetchedAt = Just 1000 }
+                in
+                Query.isStaleEntry 100000 entry
+                    |> Expect.equal True
+        ]
+
+
+-- Helpers to extract config values
+
+
+configStaleTime : QueryConfig -> Float
+configStaleTime qc =
+    case qc of
+        QueryConfig config ->
+            config.staleTimeMs
+
+
+configGcTime : QueryConfig -> Float
+configGcTime qc =
+    case qc of
+        QueryConfig config ->
+            config.gcTimeMs
+
+
+configWindowFocus : QueryConfig -> Bool
+configWindowFocus qc =
+    case qc of
+        QueryConfig config ->
+            config.windowFocus
+
+
+configReconnect : QueryConfig -> Bool
+configReconnect qc =
+    case qc of
+        QueryConfig config ->
+            config.reconnect
+
+
+configInterval : QueryConfig -> Maybe Float
+configInterval qc =
+    case qc of
+        QueryConfig config ->
+            config.interval
+
+
+configEnabled : QueryConfig -> Bool
+configEnabled qc =
+    case qc of
+        QueryConfig config ->
+            config.isEnabled
+
+
+configRetryMaxAttempts : QueryConfig -> Int
+configRetryMaxAttempts qc =
+    case qc of
+        QueryConfig config ->
+            case config.retryConfig of
+                RetryConfig rc ->
+                    rc.maxAttempts
+
+
+retryMaxAttempts : RetryConfig -> Int
+retryMaxAttempts rc =
+    case rc of
+        RetryConfig config ->
+            config.maxAttempts
+
+
+retryBaseDelay : RetryConfig -> Float
+retryBaseDelay rc =
+    case rc of
+        RetryConfig config ->
+            config.baseDelay
+
+
+retryMaxDelay : RetryConfig -> Float
+retryMaxDelay rc =
+    case rc of
+        RetryConfig config ->
+            config.maxDelay
+
+
+retryBackoffMultiplier : RetryConfig -> Float
+retryBackoffMultiplier rc =
+    case rc of
+        RetryConfig config ->
+            config.backoffMultiplier
+
+
+isFetchStatusNotFetched : FetchStatus -> Bool
+isFetchStatusNotFetched fs =
+    case fs of
+        NotFetched ->
+            True
+
+        _ ->
+            False

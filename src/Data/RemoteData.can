@@ -1,0 +1,420 @@
+module Data.RemoteData exposing
+    ( RemoteData(..)
+    , map, mapError, map2, map3
+    , andThen, withDefault
+    , toMaybe, fromResult, fromMaybe
+    , getData, isLoading, hasData, isFailure, isNotAsked, isSuccess
+    , merge
+    , succeed, loading, failure, notAsked, reloading
+    )
+
+{-| Represents data fetched from a remote source using a sum type that
+makes impossible states unrepresentable. Instead of tracking `isLoading`,
+`error`, and `data` as separate fields, use a single `RemoteData` value.
+
+The `Reloading` variant extends the classic pattern with
+stale-while-revalidate: showing old data while fetching fresh data.
+
+# Type
+@docs RemoteData
+
+# Constructors
+@docs succeed, loading, failure, notAsked, reloading
+
+# Mapping
+@docs map, mapError, map2, map3, andThen
+
+# Extracting
+@docs withDefault, toMaybe, fromResult, fromMaybe, getData
+
+# Checking
+@docs isLoading, hasData, isFailure, isNotAsked, isSuccess
+
+# Combining
+@docs merge
+-}
+
+import Maybe exposing (Maybe(..))
+import Result exposing (Result(..))
+
+
+{-| Represents the state of data fetched from a remote source.
+
+    - `NotAsked` - No request has been made yet.
+    - `Loading` - A request is in flight with no previous data.
+    - `Reloading a` - A request is in flight but previous data is available.
+    - `Success a` - The request succeeded with data.
+    - `Failure err` - The request failed with an error.
+-}
+type RemoteData err a
+    = NotAsked
+    | Loading
+    | Reloading a
+    | Success a
+    | Failure err
+
+
+{-| Create a successful RemoteData value.
+
+    succeed "hello" == Success "hello"
+-}
+succeed : a -> RemoteData err a
+succeed value =
+    Success value
+
+
+{-| Create a loading RemoteData value.
+
+    loading == Loading
+-}
+loading : RemoteData err a
+loading =
+    Loading
+
+
+{-| Create a failure RemoteData value.
+
+    failure "oops" == Failure "oops"
+-}
+failure : err -> RemoteData err a
+failure err =
+    Failure err
+
+
+{-| Create a not-asked RemoteData value.
+
+    notAsked == NotAsked
+-}
+notAsked : RemoteData err a
+notAsked =
+    NotAsked
+
+
+{-| Create a reloading RemoteData value with previous data.
+
+    reloading "cached" == Reloading "cached"
+-}
+reloading : a -> RemoteData err a
+reloading value =
+    Reloading value
+
+
+{-| Map a function over the success value. Applies to both `Success`
+and `Reloading` variants.
+
+    RemoteData.map String.toUpper (Success "hello") == Success "HELLO"
+    RemoteData.map String.toUpper Loading == Loading
+    RemoteData.map String.toUpper (Reloading "hi") == Reloading "HI"
+-}
+map : (a -> b) -> RemoteData err a -> RemoteData err b
+map f rd =
+    case rd of
+        NotAsked ->
+            NotAsked
+
+        Loading ->
+            Loading
+
+        Reloading a ->
+            Reloading (f a)
+
+        Success a ->
+            Success (f a)
+
+        Failure err ->
+            Failure err
+
+
+{-| Map a function over the error value.
+
+    RemoteData.mapError String.toUpper (Failure "bad") == Failure "BAD"
+    RemoteData.mapError String.toUpper (Success 42) == Success 42
+-}
+mapError : (err1 -> err2) -> RemoteData err1 a -> RemoteData err2 a
+mapError f rd =
+    case rd of
+        NotAsked ->
+            NotAsked
+
+        Loading ->
+            Loading
+
+        Reloading a ->
+            Reloading a
+
+        Success a ->
+            Success a
+
+        Failure err ->
+            Failure (f err)
+
+
+{-| Chain operations that may fail. Only applies to `Success` values.
+`Reloading` values are treated as not-yet-successful for chaining.
+
+    RemoteData.andThen (\x -> Success (x + 1)) (Success 1) == Success 2
+    RemoteData.andThen (\x -> Failure "err") (Success 1) == Failure "err"
+    RemoteData.andThen (\x -> Success (x + 1)) Loading == Loading
+-}
+andThen : (a -> RemoteData err b) -> RemoteData err a -> RemoteData err b
+andThen f rd =
+    case rd of
+        Success a ->
+            f a
+
+        NotAsked ->
+            NotAsked
+
+        Loading ->
+            Loading
+
+        Reloading _ ->
+            Loading
+
+        Failure err ->
+            Failure err
+
+
+{-| Combine two RemoteData values with a function. Returns the first
+non-success state encountered (checking left to right).
+
+    RemoteData.map2 (+) (Success 1) (Success 2) == Success 3
+    RemoteData.map2 (+) Loading (Success 2) == Loading
+    RemoteData.map2 (+) (Success 1) (Failure "err") == Failure "err"
+-}
+map2 : (a -> b -> c) -> RemoteData err a -> RemoteData err b -> RemoteData err c
+map2 f rdA rdB =
+    case rdA of
+        Success a ->
+            map (f a) rdB
+
+        NotAsked ->
+            NotAsked
+
+        Loading ->
+            Loading
+
+        Reloading _ ->
+            Loading
+
+        Failure err ->
+            Failure err
+
+
+{-| Combine three RemoteData values with a function.
+
+    RemoteData.map3 (\a b c -> a + b + c) (Success 1) (Success 2) (Success 3) == Success 6
+-}
+map3 : (a -> b -> c -> d) -> RemoteData err a -> RemoteData err b -> RemoteData err c -> RemoteData err d
+map3 f rdA rdB rdC =
+    case rdA of
+        Success a ->
+            map2 (f a) rdB rdC
+
+        NotAsked ->
+            NotAsked
+
+        Loading ->
+            Loading
+
+        Reloading _ ->
+            Loading
+
+        Failure err ->
+            Failure err
+
+
+{-| Extract the success value, or use a default. Returns the value
+from both `Success` and `Reloading` variants.
+
+    RemoteData.withDefault "anonymous" (Success "alice") == "alice"
+    RemoteData.withDefault "anonymous" (Reloading "bob") == "bob"
+    RemoteData.withDefault "anonymous" Loading == "anonymous"
+-}
+withDefault : a -> RemoteData err a -> a
+withDefault default rd =
+    case rd of
+        Success a ->
+            a
+
+        Reloading a ->
+            a
+
+        _ ->
+            default
+
+
+{-| Convert to `Maybe`, discarding error information. Returns `Just`
+for `Success` only.
+
+    RemoteData.toMaybe (Success 42) == Just 42
+    RemoteData.toMaybe (Reloading 42) == Nothing
+    RemoteData.toMaybe Loading == Nothing
+-}
+toMaybe : RemoteData err a -> Maybe a
+toMaybe rd =
+    case rd of
+        Success a ->
+            Just a
+
+        _ ->
+            Nothing
+
+
+{-| Convert from a `Result`. `Ok` becomes `Success`, `Err` becomes `Failure`.
+
+    RemoteData.fromResult (Ok 42) == Success 42
+    RemoteData.fromResult (Err "bad") == Failure "bad"
+-}
+fromResult : Result err a -> RemoteData err a
+fromResult result =
+    case result of
+        Ok a ->
+            Success a
+
+        Err err ->
+            Failure err
+
+
+{-| Convert from a `Maybe`. `Just` becomes `Success`, `Nothing` becomes `NotAsked`.
+
+    RemoteData.fromMaybe (Just 42) == Success 42
+    RemoteData.fromMaybe Nothing == NotAsked
+-}
+fromMaybe : Maybe a -> RemoteData err a
+fromMaybe maybeVal =
+    case maybeVal of
+        Just a ->
+            Success a
+
+        Nothing ->
+            NotAsked
+
+
+{-| Get the data value if available. Returns `Just` for both
+`Success` and `Reloading` variants. Unlike `toMaybe`, this returns
+data even during background refetching.
+
+    RemoteData.getData (Success 42) == Just 42
+    RemoteData.getData (Reloading 42) == Just 42
+    RemoteData.getData Loading == Nothing
+-}
+getData : RemoteData err a -> Maybe a
+getData rd =
+    case rd of
+        Success a ->
+            Just a
+
+        Reloading a ->
+            Just a
+
+        _ ->
+            Nothing
+
+
+{-| Check if the RemoteData is in a loading state. Returns `True` for
+both `Loading` and `Reloading`.
+
+    RemoteData.isLoading Loading == True
+    RemoteData.isLoading (Reloading 42) == True
+    RemoteData.isLoading (Success 42) == False
+-}
+isLoading : RemoteData err a -> Bool
+isLoading rd =
+    case rd of
+        Loading ->
+            True
+
+        Reloading _ ->
+            True
+
+        _ ->
+            False
+
+
+{-| Check if the RemoteData has data available. Returns `True` for
+both `Success` and `Reloading`.
+
+    RemoteData.hasData (Success 42) == True
+    RemoteData.hasData (Reloading 42) == True
+    RemoteData.hasData Loading == False
+-}
+hasData : RemoteData err a -> Bool
+hasData rd =
+    case rd of
+        Success _ ->
+            True
+
+        Reloading _ ->
+            True
+
+        _ ->
+            False
+
+
+{-| Check if the RemoteData is in a failure state.
+
+    RemoteData.isFailure (Failure "err") == True
+    RemoteData.isFailure (Success 42) == False
+-}
+isFailure : RemoteData err a -> Bool
+isFailure rd =
+    case rd of
+        Failure _ ->
+            True
+
+        _ ->
+            False
+
+
+{-| Check if the RemoteData has not been asked yet.
+
+    RemoteData.isNotAsked NotAsked == True
+    RemoteData.isNotAsked Loading == False
+-}
+isNotAsked : RemoteData err a -> Bool
+isNotAsked rd =
+    case rd of
+        NotAsked ->
+            True
+
+        _ ->
+            False
+
+
+{-| Check if the RemoteData is in a success state.
+
+    RemoteData.isSuccess (Success 42) == True
+    RemoteData.isSuccess (Reloading 42) == False
+-}
+isSuccess : RemoteData err a -> Bool
+isSuccess rd =
+    case rd of
+        Success _ ->
+            True
+
+        _ ->
+            False
+
+
+{-| Merge two RemoteData values, preferring the first that has data.
+Useful for combining cached and fresh data.
+
+    RemoteData.merge (Success "fresh") Loading == Success "fresh"
+    RemoteData.merge Loading (Success "stale") == Success "stale"
+    RemoteData.merge Loading Loading == Loading
+    RemoteData.merge (Failure "err") (Success "fallback") == Success "fallback"
+-}
+merge : RemoteData err a -> RemoteData err a -> RemoteData err a
+merge first second =
+    case getData first of
+        Just _ ->
+            first
+
+        Nothing ->
+            case getData second of
+                Just _ ->
+                    second
+
+                Nothing ->
+                    first

@@ -1,0 +1,956 @@
+module Data exposing
+    ( Cache(..), CacheInternal, Msg(..)
+    , initCache
+    , fetch, get, refetch
+    , setQueryData, release, removeQuery
+    , prefetch
+    , invalidate, invalidateExact
+    , isFetching, isStale, lastFetchedAt
+    , update
+    , subscriptions
+    , executeMutation, getMutationState, resetMutation
+    , cacheEntries, mutationEntries
+    , keyMatchesPrefix
+    )
+
+{-| Data fetching layer with query caching, stale-while-revalidate,
+mutations with optimistic updates, and pagination helpers for Canopy
+applications using The Elm Architecture.
+
+The cache stores data as `Json.Decode.Value` (opaque JSON) to support
+heterogeneous data. Type safety is recovered via `Decode.Decoder` when
+reading from the cache.
+
+# Cache
+@docs Cache, initCache, cacheEntries, mutationEntries
+
+# Fetching
+@docs fetch, get, refetch, prefetch
+
+# Cache Management
+@docs setQueryData, release, removeQuery
+@docs invalidate, invalidateExact
+
+# Query Status
+@docs isFetching, isStale, lastFetchedAt
+
+# TEA Integration
+@docs Msg, update, subscriptions
+
+# Mutations
+@docs executeMutation, getMutationState, resetMutation
+
+# Internal
+@docs keyMatchesPrefix
+-}
+
+import Data.Mutation as Mutation exposing (CacheUpdate(..), MutationConfig(..), MutationEntry, MutationId(..), MutationState(..))
+import Data.Query as Query exposing (CacheEntry, FetchStatus(..), QueryConfig(..), QueryKey(..))
+import Data.RemoteData as RemoteData exposing (RemoteData(..))
+import Dict exposing (Dict)
+import Json.Decode as Decode
+import Json.Encode as Encode
+import Maybe exposing (Maybe(..))
+import Platform.Cmd as Cmd exposing (Cmd)
+import Platform.Sub as Sub exposing (Sub)
+import Process
+import Task exposing (Task)
+import Time
+
+
+{-| The central cache that stores all query data. Stored in the
+application model. Use `initCache` to create and `update` to maintain.
+-}
+type Cache
+    = Cache CacheInternal
+
+
+type alias CacheInternal =
+    { queries : Dict (List String) CacheEntry
+    , mutations : Dict String MutationEntry
+    , nextMutationId : Int
+    }
+
+
+{-| Messages produced by the data fetching system. Wire into your
+application's update function by mapping these with your Msg type.
+-}
+type Msg
+    = FetchSucceeded (List String) Decode.Value Float
+    | FetchFailed (List String) Decode.Value
+    | RetryQuery (List String)
+    | GarbageCollect Float
+    | RefetchTick Float
+    | MutationSucceeded String Decode.Value
+    | MutationFailed String Decode.Value
+    | NoOp
+
+
+{-| Create an empty cache with no queries or mutations.
+-}
+initCache : Cache
+initCache =
+    Cache
+        { queries = Dict.empty
+        , mutations = Dict.empty
+        , nextMutationId = 0
+        }
+
+
+{-| Register a query with the cache. Returns the updated cache and a Cmd
+if the query needs to be fetched. If a matching key is already cached
+and fresh, no Cmd is produced.
+
+    let
+        ( newCache, cmd ) =
+            Data.fetch
+                (Query.queryKey [ "users", userId ])
+                Query.query
+                (fetchUser userId)
+                userDecoder
+                model.cache
+    in
+    ( { model | cache = newCache }, Cmd.map DataMsg cmd )
+-}
+fetch : QueryKey -> QueryConfig -> Task Never Decode.Value -> Decode.Decoder a -> Cache -> ( Cache, Cmd Msg )
+fetch key config fetchTask decoder cache =
+    let
+        keyList =
+            Query.queryKeyToList key
+    in
+    case cache of
+        Cache internal ->
+            case Dict.get keyList internal.queries of
+                Just entry ->
+                    let
+                        updatedEntry =
+                            { entry | subscribers = entry.subscribers + 1 }
+
+                        updatedCache =
+                            Cache { internal | queries = Dict.insert keyList updatedEntry internal.queries }
+                    in
+                    case entry.status of
+                        Fetching ->
+                            ( updatedCache, Cmd.none )
+
+                        Fetched ->
+                            ( updatedCache, Cmd.none )
+
+                        _ ->
+                            ( Cache { internal | queries = Dict.insert keyList { updatedEntry | status = Fetching } internal.queries }
+                            , makeQueryCmd keyList fetchTask
+                            )
+
+                Nothing ->
+                    let
+                        newEntry =
+                            Query.emptyCacheEntry config
+
+                        fetchingEntry =
+                            { newEntry | status = Fetching }
+
+                        updatedCache =
+                            Cache { internal | queries = Dict.insert keyList fetchingEntry internal.queries }
+                    in
+                    ( updatedCache, makeQueryCmd keyList fetchTask )
+
+
+{-| Get the current RemoteData state for a query from the cache.
+Decodes the cached JSON value using the provided decoder.
+
+    Data.get (Query.queryKey [ "users", userId ]) userDecoder model.cache
+-}
+get : QueryKey -> Decode.Decoder a -> Cache -> RemoteData Decode.Error a
+get key decoder cache =
+    let
+        keyList =
+            Query.queryKeyToList key
+    in
+    case cache of
+        Cache internal ->
+            case Dict.get keyList internal.queries of
+                Nothing ->
+                    NotAsked
+
+                Just entry ->
+                    getRemoteData decoder entry
+
+
+getRemoteData : Decode.Decoder a -> CacheEntry -> RemoteData Decode.Error a
+getRemoteData decoder entry =
+    case entry.status of
+        NotFetched ->
+            NotAsked
+
+        Fetching ->
+            case entry.data of
+                Nothing ->
+                    Loading
+
+                Just val ->
+                    decodeAsReloading decoder val
+
+        Fetched ->
+            case entry.data of
+                Nothing ->
+                    NotAsked
+
+                Just val ->
+                    decodeAsSuccess decoder val
+
+        Failed ->
+            case entry.data of
+                Nothing ->
+                    Failure (Decode.Failure "Query failed" (Encode.null))
+
+                Just val ->
+                    decodeAsSuccess decoder val
+
+
+decodeAsSuccess : Decode.Decoder a -> Decode.Value -> RemoteData Decode.Error a
+decodeAsSuccess decoder val =
+    case Decode.decodeValue decoder val of
+        Ok a ->
+            Success a
+
+        Err err ->
+            Failure err
+
+
+decodeAsReloading : Decode.Decoder a -> Decode.Value -> RemoteData Decode.Error a
+decodeAsReloading decoder val =
+    case Decode.decodeValue decoder val of
+        Ok a ->
+            Reloading a
+
+        Err err ->
+            Failure err
+
+
+{-| Force a refetch of a query, regardless of stale time.
+
+    Data.refetch (Query.queryKey [ "users", userId ]) fetchTask model.cache
+-}
+refetch : QueryKey -> Task Never Decode.Value -> Cache -> ( Cache, Cmd Msg )
+refetch key fetchTask cache =
+    let
+        keyList =
+            Query.queryKeyToList key
+    in
+    case cache of
+        Cache internal ->
+            case Dict.get keyList internal.queries of
+                Nothing ->
+                    ( cache, Cmd.none )
+
+                Just entry ->
+                    let
+                        updatedEntry =
+                            { entry | status = Fetching }
+                    in
+                    ( Cache { internal | queries = Dict.insert keyList updatedEntry internal.queries }
+                    , makeQueryCmd keyList fetchTask
+                    )
+
+
+{-| Manually set cached data for a query key. Useful for setting initial
+data from server-side rendering or for manually populating the cache.
+
+    Data.setQueryData (Query.queryKey [ "users", "123" ]) encodedUser model.cache
+-}
+setQueryData : QueryKey -> Encode.Value -> Float -> Cache -> Cache
+setQueryData key value now cache =
+    let
+        keyList =
+            Query.queryKeyToList key
+    in
+    case cache of
+        Cache internal ->
+            case Dict.get keyList internal.queries of
+                Nothing ->
+                    let
+                        newEntry =
+                            { data = Just value
+                            , status = Fetched
+                            , lastFetchedAt = Just now
+                            , staleTimeMs = 0
+                            , gcTimeMs = 300000
+                            , retryCount = 0
+                            , retryConfig = Query.defaultRetry
+                            , subscribers = 0
+                            , windowFocus = True
+                            , reconnect = True
+                            , interval = Nothing
+                            , isEnabled = True
+                            }
+                    in
+                    Cache { internal | queries = Dict.insert keyList newEntry internal.queries }
+
+                Just entry ->
+                    let
+                        updatedEntry =
+                            { entry
+                                | data = Just value
+                                , status = Fetched
+                                , lastFetchedAt = Just now
+                                , retryCount = 0
+                            }
+                    in
+                    Cache { internal | queries = Dict.insert keyList updatedEntry internal.queries }
+
+
+{-| Release a query handle, decrementing its subscriber count. Call this
+when a component unmounts or a query is no longer needed.
+
+    Data.release (Query.queryKey [ "users", userId ]) model.cache
+-}
+release : QueryKey -> Cache -> Cache
+release key cache =
+    let
+        keyList =
+            Query.queryKeyToList key
+    in
+    case cache of
+        Cache internal ->
+            case Dict.get keyList internal.queries of
+                Nothing ->
+                    cache
+
+                Just entry ->
+                    let
+                        updatedEntry =
+                            { entry | subscribers = max 0 (entry.subscribers - 1) }
+                    in
+                    Cache { internal | queries = Dict.insert keyList updatedEntry internal.queries }
+
+
+{-| Remove a query from the cache entirely.
+
+    Data.removeQuery (Query.queryKey [ "users", "old" ]) model.cache
+-}
+removeQuery : QueryKey -> Cache -> Cache
+removeQuery key cache =
+    let
+        keyList =
+            Query.queryKeyToList key
+    in
+    case cache of
+        Cache internal ->
+            Cache { internal | queries = Dict.remove keyList internal.queries }
+
+
+{-| Prefetch a query without subscribing to it.
+
+    Data.prefetch (Query.queryKey [ "users", nextId ]) Query.query fetchTask model.cache
+-}
+prefetch : QueryKey -> QueryConfig -> Task Never Decode.Value -> Cache -> ( Cache, Cmd Msg )
+prefetch key config fetchTask cache =
+    let
+        keyList =
+            Query.queryKeyToList key
+    in
+    case cache of
+        Cache internal ->
+            case Dict.get keyList internal.queries of
+                Just entry ->
+                    case entry.status of
+                        Fetching ->
+                            ( cache, Cmd.none )
+
+                        Fetched ->
+                            ( cache, Cmd.none )
+
+                        _ ->
+                            ( Cache { internal | queries = Dict.insert keyList { entry | status = Fetching } internal.queries }
+                            , makeQueryCmd keyList fetchTask
+                            )
+
+                Nothing ->
+                    let
+                        newEntry =
+                            Query.emptyCacheEntry config
+
+                        fetchingEntry =
+                            { newEntry | status = Fetching, subscribers = 0 }
+                    in
+                    ( Cache { internal | queries = Dict.insert keyList fetchingEntry internal.queries }
+                    , makeQueryCmd keyList fetchTask
+                    )
+
+
+{-| Invalidate all queries matching a key prefix. Matching entries are
+marked as needing refetch.
+
+    Data.invalidate [ "users" ] model.cache
+-}
+invalidate : List String -> Cache -> Cache
+invalidate prefix cache =
+    case cache of
+        Cache internal ->
+            let
+                updatedQueries =
+                    Dict.map
+                        (\key entry ->
+                            if keyMatchesPrefix prefix key then
+                                { entry | lastFetchedAt = Nothing }
+                            else
+                                entry
+                        )
+                        internal.queries
+            in
+            Cache { internal | queries = updatedQueries }
+
+
+{-| Invalidate a single query by exact key.
+
+    Data.invalidateExact (Query.queryKey [ "users", "123" ]) model.cache
+-}
+invalidateExact : QueryKey -> Cache -> Cache
+invalidateExact key cache =
+    let
+        keyList =
+            Query.queryKeyToList key
+    in
+    case cache of
+        Cache internal ->
+            case Dict.get keyList internal.queries of
+                Nothing ->
+                    cache
+
+                Just entry ->
+                    Cache { internal | queries = Dict.insert keyList { entry | lastFetchedAt = Nothing } internal.queries }
+
+
+{-| Check if a query is currently fetching.
+
+    Data.isFetching (Query.queryKey [ "users", "123" ]) model.cache
+-}
+isFetching : QueryKey -> Cache -> Bool
+isFetching key cache =
+    let
+        keyList =
+            Query.queryKeyToList key
+    in
+    case cache of
+        Cache internal ->
+            case Dict.get keyList internal.queries of
+                Nothing ->
+                    False
+
+                Just entry ->
+                    case entry.status of
+                        Fetching ->
+                            True
+
+                        _ ->
+                            False
+
+
+{-| Check if a query's data is stale. Returns True if the entry has
+no data, no lastFetchedAt, or is past its stale time.
+
+    Data.isStale (Query.queryKey [ "users", "123" ]) 1000 model.cache
+-}
+isStale : QueryKey -> Float -> Cache -> Bool
+isStale key now cache =
+    let
+        keyList =
+            Query.queryKeyToList key
+    in
+    case cache of
+        Cache internal ->
+            case Dict.get keyList internal.queries of
+                Nothing ->
+                    True
+
+                Just entry ->
+                    Query.isStaleEntry now entry
+
+
+{-| Get the timestamp of the last successful fetch for a query.
+
+    Data.lastFetchedAt (Query.queryKey [ "users", "123" ]) model.cache
+-}
+lastFetchedAt : QueryKey -> Cache -> Maybe Float
+lastFetchedAt key cache =
+    let
+        keyList =
+            Query.queryKeyToList key
+    in
+    case cache of
+        Cache internal ->
+            case Dict.get keyList internal.queries of
+                Nothing ->
+                    Nothing
+
+                Just entry ->
+                    entry.lastFetchedAt
+
+
+{-| Handle data system messages. Call from your application's update function.
+
+    DataMsg dataMsg ->
+        let
+            ( cache, cmd ) =
+                Data.update dataMsg model.cache
+        in
+        ( { model | cache = cache }, Cmd.map DataMsg cmd )
+-}
+update : Msg -> Cache -> ( Cache, Cmd Msg )
+update msg cache =
+    case msg of
+        FetchSucceeded keyList value now ->
+            handleFetchSuccess keyList value now cache
+
+        FetchFailed keyList errorValue ->
+            handleFetchFailed keyList errorValue cache
+
+        RetryQuery keyList ->
+            ( cache, Cmd.none )
+
+        GarbageCollect now ->
+            ( garbageCollect now cache, Cmd.none )
+
+        RefetchTick _ ->
+            ( cache, Cmd.none )
+
+        MutationSucceeded id value ->
+            handleMutationSuccess id value cache
+
+        MutationFailed id value ->
+            handleMutationFailed id value cache
+
+        NoOp ->
+            ( cache, Cmd.none )
+
+
+handleFetchSuccess : List String -> Decode.Value -> Float -> Cache -> ( Cache, Cmd Msg )
+handleFetchSuccess keyList value now cache =
+    case cache of
+        Cache internal ->
+            case Dict.get keyList internal.queries of
+                Nothing ->
+                    ( cache, Cmd.none )
+
+                Just entry ->
+                    let
+                        updatedEntry =
+                            { entry
+                                | data = Just value
+                                , status = Fetched
+                                , lastFetchedAt = Just now
+                                , retryCount = 0
+                            }
+                    in
+                    ( Cache { internal | queries = Dict.insert keyList updatedEntry internal.queries }
+                    , Cmd.none
+                    )
+
+
+handleFetchFailed : List String -> Decode.Value -> Cache -> ( Cache, Cmd Msg )
+handleFetchFailed keyList _ cache =
+    case cache of
+        Cache internal ->
+            case Dict.get keyList internal.queries of
+                Nothing ->
+                    ( cache, Cmd.none )
+
+                Just entry ->
+                    let
+                        updatedEntry =
+                            { entry
+                                | status = Failed
+                                , retryCount = entry.retryCount + 1
+                            }
+                    in
+                    ( Cache { internal | queries = Dict.insert keyList updatedEntry internal.queries }
+                    , scheduleRetry entry.retryConfig entry.retryCount keyList
+                    )
+
+
+scheduleRetry : Query.RetryConfig -> Int -> List String -> Cmd Msg
+scheduleRetry retryConfig currentCount keyList =
+    case retryConfig of
+        Query.RetryConfig config ->
+            if currentCount < config.maxAttempts then
+                let
+                    delay =
+                        Query.nextRetryDelay retryConfig currentCount
+                in
+                Task.perform (\_ -> RetryQuery keyList) (Process.sleep delay)
+            else
+                Cmd.none
+
+
+garbageCollect : Float -> Cache -> Cache
+garbageCollect now cache =
+    case cache of
+        Cache internal ->
+            let
+                shouldKeep _ entry =
+                    entry.subscribers > 0 || not (isGcCandidate now entry)
+
+                updatedQueries =
+                    Dict.filter shouldKeep internal.queries
+            in
+            Cache { internal | queries = updatedQueries }
+
+
+isGcCandidate : Float -> CacheEntry -> Bool
+isGcCandidate now entry =
+    case entry.lastFetchedAt of
+        Nothing ->
+            True
+
+        Just fetchedAt ->
+            (now - fetchedAt) > entry.gcTimeMs
+
+
+{-| Subscriptions needed by the data system. Includes a garbage collection
+timer that runs every 60 seconds.
+
+    Data.subscriptions model.cache |> Sub.map DataMsg
+-}
+subscriptions : Cache -> Sub Msg
+subscriptions cache =
+    Time.every 60000 (\posix -> GarbageCollect (toFloat (Time.posixToMillis posix)))
+
+
+-- MUTATIONS
+
+
+{-| Execute a mutation. Returns the updated cache, mutation ID, and a Cmd.
+
+    let
+        ( newCache, mutId, cmd ) =
+            Data.executeMutation
+                mutationConfig
+                inputValue
+                model.cache
+    in
+    ( { model | cache = newCache, mutId = mutId }, Cmd.map DataMsg cmd )
+-}
+executeMutation : MutationConfig -> Encode.Value -> Task Never Decode.Value -> Cache -> ( Cache, MutationId, Cmd Msg )
+executeMutation config input executeTask cache =
+    case cache of
+        Cache internal ->
+            let
+                mutId =
+                    "mut-" ++ String.fromInt internal.nextMutationId
+
+                mutEntry =
+                    Mutation.emptyMutationEntry config
+
+                snapshotEntry =
+                    addSnapshot config input internal.queries mutEntry
+
+                updatedCache =
+                    Cache
+                        { internal
+                            | mutations = Dict.insert mutId snapshotEntry internal.mutations
+                            , nextMutationId = internal.nextMutationId + 1
+                            , queries = applyOptimisticUpdates config input internal.queries
+                        }
+
+                cmd =
+                    makeMutationCmd mutId executeTask
+            in
+            ( updatedCache, MutationId mutId, cmd )
+
+
+addSnapshot : MutationConfig -> Encode.Value -> Dict (List String) CacheEntry -> MutationEntry -> MutationEntry
+addSnapshot config _ queries entry =
+    case config of
+        MutationConfig cfg ->
+            case cfg.optimisticUpdates of
+                Nothing ->
+                    entry
+
+                Just _ ->
+                    let
+                        snapshot =
+                            Dict.map (\_ e -> e.data) queries
+                    in
+                    { entry | snapshot = Just snapshot }
+
+
+applyOptimisticUpdates : MutationConfig -> Encode.Value -> Dict (List String) CacheEntry -> Dict (List String) CacheEntry
+applyOptimisticUpdates config input queries =
+    case config of
+        MutationConfig cfg ->
+            case cfg.optimisticUpdates of
+                Nothing ->
+                    queries
+
+                Just updateFn ->
+                    let
+                        updates =
+                            updateFn input
+
+                        queryData =
+                            Dict.map (\_ e -> e.data) queries
+
+                        ( updatedData, _ ) =
+                            Mutation.applyUpdates updates queryData
+                    in
+                    Dict.map
+                        (\k entry ->
+                            case Dict.get k updatedData of
+                                Just newData ->
+                                    { entry | data = newData }
+
+                                Nothing ->
+                                    entry
+                        )
+                        queries
+
+
+{-| Get the current state of a mutation.
+
+    Data.getMutationState mutId model.cache
+-}
+getMutationState : MutationId -> Cache -> MutationState
+getMutationState mutId cache =
+    case mutId of
+        MutationId id ->
+            case cache of
+                Cache internal ->
+                    case Dict.get id internal.mutations of
+                        Nothing ->
+                            Idle
+
+                        Just entry ->
+                            entry.state
+
+
+{-| Reset a mutation back to Idle state.
+
+    Data.resetMutation mutId model.cache
+-}
+resetMutation : MutationId -> Cache -> Cache
+resetMutation mutId cache =
+    case mutId of
+        MutationId id ->
+            case cache of
+                Cache internal ->
+                    Cache { internal | mutations = Dict.remove id internal.mutations }
+
+
+handleMutationSuccess : String -> Decode.Value -> Cache -> ( Cache, Cmd Msg )
+handleMutationSuccess id value cache =
+    case cache of
+        Cache internal ->
+            case Dict.get id internal.mutations of
+                Nothing ->
+                    ( cache, Cmd.none )
+
+                Just entry ->
+                    let
+                        updatedEntry =
+                            { entry | state = MutationSuccess value }
+
+                        updatedQueries =
+                            applyMutationSuccessUpdates entry.config value internal.queries
+
+                        invalidatedQueries =
+                            applyMutationInvalidations entry.config updatedQueries
+                    in
+                    ( Cache
+                        { internal
+                            | mutations = Dict.insert id updatedEntry internal.mutations
+                            , queries = invalidatedQueries
+                        }
+                    , Cmd.none
+                    )
+
+
+handleMutationFailed : String -> Decode.Value -> Cache -> ( Cache, Cmd Msg )
+handleMutationFailed id errorValue cache =
+    case cache of
+        Cache internal ->
+            case Dict.get id internal.mutations of
+                Nothing ->
+                    ( cache, Cmd.none )
+
+                Just entry ->
+                    let
+                        updatedEntry =
+                            { entry | state = MutationFailure errorValue }
+
+                        restoredQueries =
+                            restoreSnapshot entry internal.queries
+
+                        errorQueries =
+                            applyMutationErrorUpdates entry.config errorValue restoredQueries
+                    in
+                    ( Cache
+                        { internal
+                            | mutations = Dict.insert id updatedEntry internal.mutations
+                            , queries = errorQueries
+                        }
+                    , Cmd.none
+                    )
+
+
+restoreSnapshot : MutationEntry -> Dict (List String) CacheEntry -> Dict (List String) CacheEntry
+restoreSnapshot entry queries =
+    case entry.snapshot of
+        Nothing ->
+            queries
+
+        Just snapshot ->
+            Dict.map
+                (\k e ->
+                    case Dict.get k snapshot of
+                        Just snapshotData ->
+                            { e | data = snapshotData }
+
+                        Nothing ->
+                            e
+                )
+                queries
+
+
+applyMutationSuccessUpdates : MutationConfig -> Decode.Value -> Dict (List String) CacheEntry -> Dict (List String) CacheEntry
+applyMutationSuccessUpdates config value queries =
+    case config of
+        MutationConfig cfg ->
+            case cfg.onSuccessUpdates of
+                Nothing ->
+                    queries
+
+                Just updateFn ->
+                    applyMutationCacheUpdates (updateFn value) queries
+
+
+applyMutationErrorUpdates : MutationConfig -> Decode.Value -> Dict (List String) CacheEntry -> Dict (List String) CacheEntry
+applyMutationErrorUpdates config errorValue queries =
+    case config of
+        MutationConfig cfg ->
+            case cfg.onErrorUpdates of
+                Nothing ->
+                    queries
+
+                Just updateFn ->
+                    applyMutationCacheUpdates (updateFn errorValue) queries
+
+
+applyMutationInvalidations : MutationConfig -> Dict (List String) CacheEntry -> Dict (List String) CacheEntry
+applyMutationInvalidations config queries =
+    case config of
+        MutationConfig cfg ->
+            List.foldl
+                (\prefix qs ->
+                    Dict.map
+                        (\key entry ->
+                            if keyMatchesPrefix prefix key then
+                                { entry | lastFetchedAt = Nothing }
+                            else
+                                entry
+                        )
+                        qs
+                )
+                queries
+                cfg.invalidateKeys
+
+
+applyMutationCacheUpdates : List CacheUpdate -> Dict (List String) CacheEntry -> Dict (List String) CacheEntry
+applyMutationCacheUpdates updates queries =
+    let
+        queryData =
+            Dict.map (\_ e -> e.data) queries
+
+        ( updatedData, invalidations ) =
+            Mutation.applyUpdates updates queryData
+
+        withData =
+            Dict.map
+                (\k entry ->
+                    case Dict.get k updatedData of
+                        Just newData ->
+                            { entry | data = newData }
+
+                        Nothing ->
+                            entry
+                )
+                queries
+
+        withInvalidations =
+            List.foldl
+                (\prefix qs ->
+                    Dict.map
+                        (\key entry ->
+                            if keyMatchesPrefix prefix key then
+                                { entry | lastFetchedAt = Nothing }
+                            else
+                                entry
+                        )
+                        qs
+                )
+                withData
+                invalidations
+    in
+    withInvalidations
+
+
+{-| Check if a key matches a prefix. A key matches if its initial
+segments are equal to the prefix segments.
+
+    keyMatchesPrefix [ "users" ] [ "users", "123" ] == True
+    keyMatchesPrefix [ "users" ] [ "posts", "1" ] == False
+    keyMatchesPrefix [] [ "anything" ] == True
+-}
+keyMatchesPrefix : List String -> List String -> Bool
+keyMatchesPrefix prefix key =
+    case prefix of
+        [] ->
+            True
+
+        p :: ps ->
+            case key of
+                [] ->
+                    False
+
+                k :: ks ->
+                    p == k && keyMatchesPrefix ps ks
+
+
+{-| Get all cache entries. Useful for debugging.
+-}
+cacheEntries : Cache -> Dict (List String) CacheEntry
+cacheEntries cache =
+    case cache of
+        Cache internal ->
+            internal.queries
+
+
+{-| Get all mutation entries. Useful for debugging.
+-}
+mutationEntries : Cache -> Dict String MutationEntry
+mutationEntries cache =
+    case cache of
+        Cache internal ->
+            internal.mutations
+
+
+-- INTERNAL: Cmd helpers
+
+
+makeQueryCmd : List String -> Task Never Decode.Value -> Cmd Msg
+makeQueryCmd keyList fetchTask =
+    Task.perform
+        (\value ->
+            let
+                now =
+                    0
+            in
+            FetchSucceeded keyList value now
+        )
+        fetchTask
+
+
+makeMutationCmd : String -> Task Never Decode.Value -> Cmd Msg
+makeMutationCmd mutId executeTask =
+    Task.perform
+        (\value -> MutationSucceeded mutId value)
+        executeTask

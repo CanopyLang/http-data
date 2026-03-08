@@ -1,0 +1,311 @@
+module Data.Query exposing
+    ( QueryKey(..), queryKey, queryKeyToList
+    , QueryConfig(..), query
+    , staleTime, gcTime, retry, noRetry
+    , refetchOnWindowFocus, refetchOnReconnect, refetchInterval
+    , enabled
+    , RetryConfig(..), defaultRetry
+    , FetchStatus(..)
+    , CacheEntry, emptyCacheEntry
+    , nextRetryDelay
+    , isStaleEntry
+    )
+
+{-| Query configuration for data fetching. Defines how data is fetched,
+when it becomes stale, and when it should be refetched.
+
+# Query Keys
+@docs QueryKey, queryKey, queryKeyToList
+
+# Query Configuration
+@docs QueryConfig, query, staleTime, gcTime, retry, noRetry
+@docs refetchOnWindowFocus, refetchOnReconnect, refetchInterval, enabled
+
+# Retry
+@docs RetryConfig, defaultRetry, nextRetryDelay
+
+# Cache Entry (Internal)
+@docs FetchStatus, CacheEntry, emptyCacheEntry, isStaleEntry
+-}
+
+import Json.Decode as Decode
+import Maybe exposing (Maybe(..))
+
+
+{-| A unique identifier for a cached query. Queries with the same key share
+cached data and are deduplicated. Keys are structured as a list of comparable
+segments for hierarchical invalidation.
+
+    queryKey [ "users", userId ]
+    queryKey [ "posts", "list", String.fromInt page ]
+-}
+type QueryKey
+    = QueryKey (List String)
+
+
+{-| Create a query key from a list of string segments.
+
+    queryKey [ "users", "123" ]
+-}
+queryKey : List String -> QueryKey
+queryKey segments =
+    QueryKey segments
+
+
+{-| Extract the list of string segments from a query key.
+Used internally for Dict operations and key matching.
+-}
+queryKeyToList : QueryKey -> List String
+queryKeyToList qk =
+    case qk of
+        QueryKey segments ->
+            segments
+
+
+{-| Configuration for how a query behaves.
+
+    - `staleTime` - How long (ms) data is considered fresh. Default: 0.
+    - `gcTime` - How long (ms) unused entries persist. Default: 300000 (5 min).
+    - `retry` - Retry configuration for failed queries.
+    - `refetchOnWindowFocus` - Refetch stale data when window gains focus. Default: True.
+    - `refetchOnReconnect` - Refetch stale data when network reconnects. Default: True.
+    - `refetchInterval` - Polling interval in ms. Default: Nothing.
+    - `enabled` - Whether the query is active. Default: True.
+-}
+type QueryConfig
+    = QueryConfig
+        { staleTimeMs : Float
+        , gcTimeMs : Float
+        , retryConfig : RetryConfig
+        , windowFocus : Bool
+        , reconnect : Bool
+        , interval : Maybe Float
+        , isEnabled : Bool
+        }
+
+
+{-| Retry configuration for failed queries.
+
+    - `maxAttempts` - Maximum number of retry attempts. Default: 3.
+    - `baseDelay` - Initial delay in ms before first retry. Default: 1000.
+    - `maxDelay` - Maximum delay between retries. Default: 30000.
+    - `backoffMultiplier` - Multiplier for exponential backoff. Default: 2.
+-}
+type RetryConfig
+    = RetryConfig
+        { maxAttempts : Int
+        , baseDelay : Float
+        , maxDelay : Float
+        , backoffMultiplier : Float
+        }
+
+
+{-| Default retry configuration: 3 attempts, 1s base delay, 30s max,
+2x backoff multiplier.
+-}
+defaultRetry : RetryConfig
+defaultRetry =
+    RetryConfig
+        { maxAttempts = 3
+        , baseDelay = 1000
+        , maxDelay = 30000
+        , backoffMultiplier = 2
+        }
+
+
+{-| Calculate the delay for the next retry attempt.
+
+    nextRetryDelay defaultRetry 0 == 1000
+    nextRetryDelay defaultRetry 1 == 2000
+    nextRetryDelay defaultRetry 2 == 4000
+-}
+nextRetryDelay : RetryConfig -> Int -> Float
+nextRetryDelay rc attempt =
+    case rc of
+        RetryConfig config ->
+            let
+                delay =
+                    config.baseDelay * (config.backoffMultiplier ^ toFloat attempt)
+            in
+            min delay config.maxDelay
+
+
+{-| Create a query configuration with sensible defaults.
+
+    query
+    -- staleTime: 0 (always stale, refetch on access)
+    -- gcTime: 300000 (5 minutes)
+    -- retry: 3 attempts with exponential backoff
+    -- refetchOnWindowFocus: True
+    -- refetchOnReconnect: True
+    -- refetchInterval: Nothing
+    -- enabled: True
+-}
+query : QueryConfig
+query =
+    QueryConfig
+        { staleTimeMs = 0
+        , gcTimeMs = 300000
+        , retryConfig = defaultRetry
+        , windowFocus = True
+        , reconnect = True
+        , interval = Nothing
+        , isEnabled = True
+        }
+
+
+{-| Set how long (in ms) data is considered fresh before becoming stale.
+While fresh, the cached value is returned without refetching.
+
+    query |> staleTime 60000  -- fresh for 1 minute
+-}
+staleTime : Float -> QueryConfig -> QueryConfig
+staleTime ms qc =
+    case qc of
+        QueryConfig config ->
+            QueryConfig { config | staleTimeMs = ms }
+
+
+{-| Set how long (in ms) unused cache entries persist before garbage collection.
+
+    query |> gcTime 600000  -- keep for 10 minutes
+-}
+gcTime : Float -> QueryConfig -> QueryConfig
+gcTime ms qc =
+    case qc of
+        QueryConfig config ->
+            QueryConfig { config | gcTimeMs = ms }
+
+
+{-| Configure retry behavior for failed queries.
+
+    query
+        |> retry (RetryConfig { maxAttempts = 5, baseDelay = 2000, maxDelay = 60000, backoffMultiplier = 2 })
+-}
+retry : RetryConfig -> QueryConfig -> QueryConfig
+retry rc qc =
+    case qc of
+        QueryConfig config ->
+            QueryConfig { config | retryConfig = rc }
+
+
+{-| Disable all retries for a query.
+
+    query |> noRetry
+-}
+noRetry : QueryConfig -> QueryConfig
+noRetry qc =
+    case qc of
+        QueryConfig config ->
+            QueryConfig { config | retryConfig = RetryConfig { maxAttempts = 0, baseDelay = 0, maxDelay = 0, backoffMultiplier = 0 } }
+
+
+{-| Enable or disable refetching when the browser window regains focus.
+Default: True.
+
+    query |> refetchOnWindowFocus False
+-}
+refetchOnWindowFocus : Bool -> QueryConfig -> QueryConfig
+refetchOnWindowFocus val qc =
+    case qc of
+        QueryConfig config ->
+            QueryConfig { config | windowFocus = val }
+
+
+{-| Enable or disable refetching when the browser reconnects to the network.
+Default: True.
+
+    query |> refetchOnReconnect False
+-}
+refetchOnReconnect : Bool -> QueryConfig -> QueryConfig
+refetchOnReconnect val qc =
+    case qc of
+        QueryConfig config ->
+            QueryConfig { config | reconnect = val }
+
+
+{-| Set a polling interval (in ms) for periodic refetching.
+
+    query |> refetchInterval 30000  -- poll every 30s
+-}
+refetchInterval : Float -> QueryConfig -> QueryConfig
+refetchInterval ms qc =
+    case qc of
+        QueryConfig config ->
+            QueryConfig { config | interval = Just ms }
+
+
+{-| Enable or disable the query. Disabled queries do not fetch.
+
+    query |> enabled False
+-}
+enabled : Bool -> QueryConfig -> QueryConfig
+enabled val qc =
+    case qc of
+        QueryConfig config ->
+            QueryConfig { config | isEnabled = val }
+
+
+-- INTERNAL: Cache entry types used by the Data module
+
+
+{-| The fetch status of a cache entry.
+-}
+type FetchStatus
+    = NotFetched
+    | Fetching
+    | Fetched
+    | Failed
+
+
+{-| A cache entry storing query data and metadata.
+-}
+type alias CacheEntry =
+    { data : Maybe Decode.Value
+    , status : FetchStatus
+    , lastFetchedAt : Maybe Float
+    , staleTimeMs : Float
+    , gcTimeMs : Float
+    , retryCount : Int
+    , retryConfig : RetryConfig
+    , subscribers : Int
+    , windowFocus : Bool
+    , reconnect : Bool
+    , interval : Maybe Float
+    , isEnabled : Bool
+    }
+
+
+{-| Create an empty cache entry from a query config.
+-}
+emptyCacheEntry : QueryConfig -> CacheEntry
+emptyCacheEntry qc =
+    case qc of
+        QueryConfig config ->
+            { data = Nothing
+            , status = NotFetched
+            , lastFetchedAt = Nothing
+            , staleTimeMs = config.staleTimeMs
+            , gcTimeMs = config.gcTimeMs
+            , retryCount = 0
+            , retryConfig = config.retryConfig
+            , subscribers = 1
+            , windowFocus = config.windowFocus
+            , reconnect = config.reconnect
+            , interval = config.interval
+            , isEnabled = config.isEnabled
+            }
+
+
+{-| Check if a cache entry is stale given the current time.
+A cache entry is stale if it has been fetched and the time since
+last fetch exceeds the stale time, or if it has never been fetched.
+-}
+isStaleEntry : Float -> CacheEntry -> Bool
+isStaleEntry now entry =
+    case entry.lastFetchedAt of
+        Nothing ->
+            True
+
+        Just fetchedAt ->
+            (now - fetchedAt) > entry.staleTimeMs

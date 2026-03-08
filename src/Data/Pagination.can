@@ -1,0 +1,321 @@
+module Data.Pagination exposing
+    ( Page
+    , PaginatedQuery(..), paginated, initPage
+    , currentPage, pageSize, queryKeyForPage
+    , goToPage, nextPage, previousPage
+    , hasNextPage, hasPreviousPage
+    , CursorPage
+    , InfiniteQuery(..), infinite
+    , canFetchMore, isFetchingMore, resetInfinite
+    , allLoadedItems
+    , infinitePages, infiniteNextCursor, infiniteHasMore
+    , addInfinitePage, startFetchingMore
+    , paginatedCurrentPage, paginatedPageSize
+    )
+
+{-| Helpers for paginated and infinite-scroll data fetching patterns.
+Provides offset-based and cursor-based pagination types.
+
+# Offset-Based Pagination
+@docs Page, PaginatedQuery, paginated, initPage
+@docs currentPage, pageSize, queryKeyForPage
+@docs goToPage, nextPage, previousPage
+@docs hasNextPage, hasPreviousPage
+
+# Cursor-Based Pagination (Infinite Scroll)
+@docs CursorPage, InfiniteQuery, infinite
+@docs canFetchMore, isFetchingMore, resetInfinite
+@docs allLoadedItems, infinitePages, infiniteNextCursor, infiniteHasMore
+@docs addInfinitePage, startFetchingMore
+
+# Accessors
+@docs paginatedCurrentPage, paginatedPageSize
+-}
+
+import Data.RemoteData exposing (RemoteData(..))
+import Dict exposing (Dict)
+import Maybe exposing (Maybe(..))
+import String
+
+
+{-| A paginated result with metadata for offset-based pagination.
+-}
+type alias Page a =
+    { items : List a
+    , totalItems : Int
+    , currentPage : Int
+    , totalPages : Int
+    , pageSize : Int
+    }
+
+
+{-| State for managing paginated queries.
+-}
+type PaginatedQuery
+    = PaginatedQuery
+        { current : Int
+        , size : Int
+        , keyPrefix : List String
+        }
+
+
+{-| A cursor-based pagination result.
+-}
+type alias CursorPage a cursor =
+    { items : List a
+    , nextCursor : Maybe cursor
+    , hasMore : Bool
+    }
+
+
+{-| State for managing cursor-based (infinite scroll) queries.
+-}
+type InfiniteQuery a cursor
+    = InfiniteQuery
+        { pages : List (CursorPage a cursor)
+        , cursor : Maybe cursor
+        , more : Bool
+        , fetching : Bool
+        , keyPrefix : List String
+        }
+
+
+{-| Create a paginated query with default settings. Starts at page 1.
+
+    paginated
+        { keyPrefix = [ "users", "list" ]
+        , pageSize = 20
+        }
+-}
+paginated : { keyPrefix : List String, pageSize : Int } -> PaginatedQuery
+paginated config =
+    PaginatedQuery
+        { current = 1
+        , size = config.pageSize
+        , keyPrefix = config.keyPrefix
+        }
+
+
+{-| Initialize a paginated query at a specific page.
+
+    paginated { keyPrefix = [ "users" ], pageSize = 20 }
+        |> initPage 3
+-}
+initPage : Int -> PaginatedQuery -> PaginatedQuery
+initPage page pq =
+    case pq of
+        PaginatedQuery config ->
+            PaginatedQuery { config | current = max 1 page }
+
+
+{-| Get the current page number.
+-}
+currentPage : PaginatedQuery -> Int
+currentPage pq =
+    case pq of
+        PaginatedQuery config ->
+            config.current
+
+
+{-| Get the current page number. Alias for `currentPage`.
+-}
+paginatedCurrentPage : PaginatedQuery -> Int
+paginatedCurrentPage pq =
+    currentPage pq
+
+
+{-| Get the page size.
+-}
+pageSize : PaginatedQuery -> Int
+pageSize pq =
+    case pq of
+        PaginatedQuery config ->
+            config.size
+
+
+{-| Get the page size. Alias for `pageSize`.
+-}
+paginatedPageSize : PaginatedQuery -> Int
+paginatedPageSize pq =
+    pageSize pq
+
+
+{-| Generate the query key for a specific page.
+
+    queryKeyForPage (paginated { keyPrefix = [ "users" ], pageSize = 20 }) 3
+    -- [ "users", "page", "3", "size", "20" ]
+-}
+queryKeyForPage : PaginatedQuery -> Int -> List String
+queryKeyForPage pq page =
+    case pq of
+        PaginatedQuery config ->
+            config.keyPrefix ++ [ "page", String.fromInt page, "size", String.fromInt config.size ]
+
+
+{-| Move to a specific page.
+
+    goToPage 5 myPaginatedQuery
+-}
+goToPage : Int -> PaginatedQuery -> PaginatedQuery
+goToPage page pq =
+    case pq of
+        PaginatedQuery config ->
+            PaginatedQuery { config | current = max 1 page }
+
+
+{-| Move to the next page.
+
+    nextPage myPaginatedQuery
+-}
+nextPage : PaginatedQuery -> PaginatedQuery
+nextPage pq =
+    case pq of
+        PaginatedQuery config ->
+            PaginatedQuery { config | current = config.current + 1 }
+
+
+{-| Move to the previous page. Will not go below page 1.
+
+    previousPage myPaginatedQuery
+-}
+previousPage : PaginatedQuery -> PaginatedQuery
+previousPage pq =
+    case pq of
+        PaginatedQuery config ->
+            PaginatedQuery { config | current = max 1 (config.current - 1) }
+
+
+{-| Check if there is a next page based on page data. Requires
+a `Page` record to check total pages.
+
+    hasNextPage { totalPages = 5 } (paginated { keyPrefix = [ "users" ], pageSize = 20 })
+    -- True (if current page < 5)
+-}
+hasNextPage : { a | totalPages : Int } -> PaginatedQuery -> Bool
+hasNextPage pageInfo pq =
+    currentPage pq < pageInfo.totalPages
+
+
+{-| Check if there is a previous page. True when current page > 1.
+
+    hasPreviousPage myQuery == True  -- if current page > 1
+-}
+hasPreviousPage : PaginatedQuery -> Bool
+hasPreviousPage pq =
+    currentPage pq > 1
+
+
+{-| Create an infinite query with cursor-based pagination.
+
+    infinite { keyPrefix = [ "feed" ] }
+-}
+infinite : { keyPrefix : List String } -> InfiniteQuery a cursor
+infinite config =
+    InfiniteQuery
+        { pages = []
+        , cursor = Nothing
+        , more = True
+        , fetching = False
+        , keyPrefix = config.keyPrefix
+        }
+
+
+{-| Check if more pages can be fetched.
+
+    canFetchMore myInfiniteQuery == True
+-}
+canFetchMore : InfiniteQuery a cursor -> Bool
+canFetchMore iq =
+    case iq of
+        InfiniteQuery config ->
+            config.more && not config.fetching
+
+
+{-| Check if a fetch-more request is currently in flight.
+
+    isFetchingMore myInfiniteQuery == False
+-}
+isFetchingMore : InfiniteQuery a cursor -> Bool
+isFetchingMore iq =
+    case iq of
+        InfiniteQuery config ->
+            config.fetching
+
+
+{-| Reset the infinite query to its initial state (discard all pages).
+
+    resetInfinite myInfiniteQuery
+-}
+resetInfinite : InfiniteQuery a cursor -> InfiniteQuery a cursor
+resetInfinite iq =
+    case iq of
+        InfiniteQuery config ->
+            InfiniteQuery
+                { config
+                    | pages = []
+                    , cursor = Nothing
+                    , more = True
+                    , fetching = False
+                }
+
+
+{-| Get all loaded items across all pages, flattened into a single list.
+
+    allLoadedItems myInfiniteQuery
+-}
+allLoadedItems : InfiniteQuery a cursor -> List a
+allLoadedItems iq =
+    case iq of
+        InfiniteQuery config ->
+            List.concatMap .items config.pages
+
+
+{-| Get the list of loaded pages.
+-}
+infinitePages : InfiniteQuery a cursor -> List (CursorPage a cursor)
+infinitePages iq =
+    case iq of
+        InfiniteQuery config ->
+            config.pages
+
+
+{-| Get the next cursor for fetching more data.
+-}
+infiniteNextCursor : InfiniteQuery a cursor -> Maybe cursor
+infiniteNextCursor iq =
+    case iq of
+        InfiniteQuery config ->
+            config.cursor
+
+
+{-| Check if the server reported more data is available.
+-}
+infiniteHasMore : InfiniteQuery a cursor -> Bool
+infiniteHasMore iq =
+    case iq of
+        InfiniteQuery config ->
+            config.more
+
+
+{-| Add a newly fetched page to the infinite query and update the cursor.
+-}
+addInfinitePage : CursorPage a cursor -> InfiniteQuery a cursor -> InfiniteQuery a cursor
+addInfinitePage page iq =
+    case iq of
+        InfiniteQuery config ->
+            InfiniteQuery
+                { config
+                    | pages = config.pages ++ [ page ]
+                    , cursor = page.nextCursor
+                    , more = page.hasMore
+                    , fetching = False
+                }
+
+
+{-| Mark the infinite query as currently fetching more data.
+-}
+startFetchingMore : InfiniteQuery a cursor -> InfiniteQuery a cursor
+startFetchingMore iq =
+    case iq of
+        InfiniteQuery config ->
+            InfiniteQuery { config | fetching = True }

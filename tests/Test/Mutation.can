@@ -1,0 +1,291 @@
+module Test.Mutation exposing (main, tests)
+
+import Basics exposing (..)
+import Data.Mutation as Mutation exposing (CacheUpdate(..), MutationConfig(..), MutationId(..), MutationState(..))
+import Data.Query as Query exposing (QueryKey(..))
+import Dict
+import Expect
+import Json.Decode as Decode
+import Json.Encode as Encode
+import Maybe exposing (Maybe(..))
+import Test exposing (..)
+
+
+main : Test
+main =
+    tests
+
+
+tests : Test
+tests =
+    describe "Data.Mutation"
+        [ configTests
+        , cacheUpdateTests
+        , applyUpdateTests
+        , mutationEntryTests
+        ]
+
+
+configTests : Test
+configTests =
+    describe "MutationConfig"
+        [ test "mutation creates default config" <|
+            \() ->
+                hasOnSuccess Mutation.mutation
+                    |> Expect.equal False
+        , test "onSuccess sets callback" <|
+            \() ->
+                Mutation.mutation
+                    |> Mutation.onSuccess (\_ -> [])
+                    |> hasOnSuccess
+                    |> Expect.equal True
+        , test "onError sets callback" <|
+            \() ->
+                Mutation.mutation
+                    |> Mutation.onError (\_ -> [])
+                    |> hasOnError
+                    |> Expect.equal True
+        , test "optimistic sets callback" <|
+            \() ->
+                Mutation.mutation
+                    |> Mutation.optimistic (\_ -> [])
+                    |> hasOptimistic
+                    |> Expect.equal True
+        , test "invalidateOnSuccess adds prefix" <|
+            \() ->
+                Mutation.mutation
+                    |> Mutation.invalidateOnSuccess [ "users" ]
+                    |> invalidateKeyCount
+                    |> Expect.equal 1
+        , test "multiple invalidateOnSuccess accumulate" <|
+            \() ->
+                Mutation.mutation
+                    |> Mutation.invalidateOnSuccess [ "users" ]
+                    |> Mutation.invalidateOnSuccess [ "posts" ]
+                    |> invalidateKeyCount
+                    |> Expect.equal 2
+        , test "pipeline chaining" <|
+            \() ->
+                Mutation.mutation
+                    |> Mutation.onSuccess (\_ -> [])
+                    |> Mutation.onError (\_ -> [])
+                    |> Mutation.optimistic (\_ -> [])
+                    |> Mutation.invalidateOnSuccess [ "users" ]
+                    |> hasOnSuccess
+                    |> Expect.equal True
+        ]
+
+
+cacheUpdateTests : Test
+cacheUpdateTests =
+    describe "CacheUpdate constructors"
+        [ test "setData creates SetQueryData" <|
+            \() ->
+                isSetQueryData (Mutation.setData (Query.queryKey [ "users" ]) Encode.null)
+                    |> Expect.equal True
+        , test "invalidateMatching creates InvalidateMatching" <|
+            \() ->
+                isInvalidateMatching (Mutation.invalidateMatching [ "users" ])
+                    |> Expect.equal True
+        , test "invalidateExact creates InvalidateQuery" <|
+            \() ->
+                isInvalidateQuery (Mutation.invalidateExact (Query.queryKey [ "users", "123" ]))
+                    |> Expect.equal True
+        , test "removeQuery creates RemoveQuery" <|
+            \() ->
+                isRemoveQuery (Mutation.removeQuery (Query.queryKey [ "users", "123" ]))
+                    |> Expect.equal True
+        ]
+
+
+applyUpdateTests : Test
+applyUpdateTests =
+    describe "applyUpdates"
+        [ test "SetQueryData inserts data" <|
+            \() ->
+                let
+                    updates =
+                        [ Mutation.setData (Query.queryKey [ "users", "1" ]) (Encode.string "alice") ]
+
+                    ( result, _ ) =
+                        Mutation.applyUpdates updates Dict.empty
+                in
+                Dict.get [ "users", "1" ] result
+                    |> Expect.equal (Just (Just (Encode.string "alice")))
+        , test "RemoveQuery removes data" <|
+            \() ->
+                let
+                    initial =
+                        Dict.insert [ "users", "1" ] (Just (Encode.string "alice")) Dict.empty
+
+                    updates =
+                        [ Mutation.removeQuery (Query.queryKey [ "users", "1" ]) ]
+
+                    ( result, _ ) =
+                        Mutation.applyUpdates updates initial
+                in
+                Dict.get [ "users", "1" ] result
+                    |> Expect.equal Nothing
+        , test "InvalidateQuery records invalidation" <|
+            \() ->
+                let
+                    updates =
+                        [ Mutation.invalidateExact (Query.queryKey [ "users", "1" ]) ]
+
+                    ( _, invalidations ) =
+                        Mutation.applyUpdates updates Dict.empty
+                in
+                List.length invalidations
+                    |> Expect.equal 1
+        , test "InvalidateMatching records invalidation" <|
+            \() ->
+                let
+                    updates =
+                        [ Mutation.invalidateMatching [ "users" ] ]
+
+                    ( _, invalidations ) =
+                        Mutation.applyUpdates updates Dict.empty
+                in
+                List.length invalidations
+                    |> Expect.equal 1
+        , test "multiple updates applied in order" <|
+            \() ->
+                let
+                    updates =
+                        [ Mutation.setData (Query.queryKey [ "a" ]) (Encode.int 1)
+                        , Mutation.setData (Query.queryKey [ "b" ]) (Encode.int 2)
+                        , Mutation.invalidateMatching [ "c" ]
+                        ]
+
+                    ( result, invalidations ) =
+                        Mutation.applyUpdates updates Dict.empty
+                in
+                ( Dict.size result, List.length invalidations )
+                    |> Expect.equal ( 2, 1 )
+        , test "empty updates produce no changes" <|
+            \() ->
+                let
+                    ( result, invalidations ) =
+                        Mutation.applyUpdates [] Dict.empty
+                in
+                ( Dict.size result, List.length invalidations )
+                    |> Expect.equal ( 0, 0 )
+        ]
+
+
+mutationEntryTests : Test
+mutationEntryTests =
+    describe "MutationEntry"
+        [ test "emptyMutationEntry has Mutating state" <|
+            \() ->
+                let
+                    entry =
+                        Mutation.emptyMutationEntry Mutation.mutation
+                in
+                isMutating entry.state
+                    |> Expect.equal True
+        , test "emptyMutationEntry has no snapshot" <|
+            \() ->
+                let
+                    entry =
+                        Mutation.emptyMutationEntry Mutation.mutation
+                in
+                entry.snapshot
+                    |> Expect.equal Nothing
+        ]
+
+
+-- Helpers
+
+
+hasOnSuccess : MutationConfig -> Bool
+hasOnSuccess mc =
+    case mc of
+        MutationConfig config ->
+            case config.onSuccessUpdates of
+                Just _ ->
+                    True
+
+                Nothing ->
+                    False
+
+
+hasOnError : MutationConfig -> Bool
+hasOnError mc =
+    case mc of
+        MutationConfig config ->
+            case config.onErrorUpdates of
+                Just _ ->
+                    True
+
+                Nothing ->
+                    False
+
+
+hasOptimistic : MutationConfig -> Bool
+hasOptimistic mc =
+    case mc of
+        MutationConfig config ->
+            case config.optimisticUpdates of
+                Just _ ->
+                    True
+
+                Nothing ->
+                    False
+
+
+invalidateKeyCount : MutationConfig -> Int
+invalidateKeyCount mc =
+    case mc of
+        MutationConfig config ->
+            List.length config.invalidateKeys
+
+
+isSetQueryData : CacheUpdate -> Bool
+isSetQueryData cu =
+    case cu of
+        SetQueryData _ _ ->
+            True
+
+        _ ->
+            False
+
+
+isInvalidateMatching : CacheUpdate -> Bool
+isInvalidateMatching cu =
+    case cu of
+        InvalidateMatching _ ->
+            True
+
+        _ ->
+            False
+
+
+isInvalidateQuery : CacheUpdate -> Bool
+isInvalidateQuery cu =
+    case cu of
+        InvalidateQuery _ ->
+            True
+
+        _ ->
+            False
+
+
+isRemoveQuery : CacheUpdate -> Bool
+isRemoveQuery cu =
+    case cu of
+        RemoveQuery _ ->
+            True
+
+        _ ->
+            False
+
+
+isMutating : MutationState -> Bool
+isMutating ms =
+    case ms of
+        Mutating ->
+            True
+
+        _ ->
+            False

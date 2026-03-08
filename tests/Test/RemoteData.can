@@ -1,0 +1,486 @@
+module Test.RemoteData exposing (main, tests)
+
+import Basics exposing (..)
+import Data.RemoteData as RD exposing (RemoteData(..))
+import Expect
+import Maybe exposing (Maybe(..))
+import Result exposing (Result(..))
+import Test exposing (..)
+
+
+main : Test
+main =
+    tests
+
+
+tests : Test
+tests =
+    describe "Data.RemoteData"
+        [ constructorTests
+        , mapTests
+        , mapErrorTests
+        , andThenTests
+        , map2Tests
+        , map3Tests
+        , withDefaultTests
+        , toMaybeTests
+        , fromResultTests
+        , fromMaybeTests
+        , getDataTests
+        , isLoadingTests
+        , hasDataTests
+        , isFailureTests
+        , isNotAskedTests
+        , isSuccessTests
+        , mergeTests
+        ]
+
+
+constructorTests : Test
+constructorTests =
+    describe "constructors"
+        [ test "succeed creates Success" <|
+            \() ->
+                RD.hasData (RD.succeed 42)
+                    |> Expect.equal True
+        , test "loading creates Loading" <|
+            \() ->
+                RD.isLoading RD.loading
+                    |> Expect.equal True
+        , test "failure creates Failure" <|
+            \() ->
+                RD.isFailure (RD.failure "err")
+                    |> Expect.equal True
+        , test "notAsked creates NotAsked" <|
+            \() ->
+                RD.isNotAsked RD.notAsked
+                    |> Expect.equal True
+        , test "reloading creates Reloading" <|
+            \() ->
+                RD.isLoading (RD.reloading 42)
+                    |> Expect.equal True
+        , test "reloading has data" <|
+            \() ->
+                RD.hasData (RD.reloading 42)
+                    |> Expect.equal True
+        ]
+
+
+mapTests : Test
+mapTests =
+    describe "map"
+        [ test "maps Success" <|
+            \() ->
+                RD.map (\x -> x + 1) (Success 1)
+                    |> RD.withDefault 0
+                    |> Expect.equal 2
+        , test "maps Reloading" <|
+            \() ->
+                RD.map (\x -> x + 1) (Reloading 1)
+                    |> RD.withDefault 0
+                    |> Expect.equal 2
+        , test "passes through Loading" <|
+            \() ->
+                RD.map (\x -> x + 1) Loading
+                    |> RD.isLoading
+                    |> Expect.equal True
+        , test "passes through NotAsked" <|
+            \() ->
+                RD.map (\x -> x + 1) NotAsked
+                    |> RD.isNotAsked
+                    |> Expect.equal True
+        , test "passes through Failure" <|
+            \() ->
+                RD.map (\x -> x + 1) (Failure "err")
+                    |> RD.isFailure
+                    |> Expect.equal True
+        ]
+
+
+mapErrorTests : Test
+mapErrorTests =
+    describe "mapError"
+        [ test "maps Failure error" <|
+            \() ->
+                RD.mapError String.toUpper (Failure "bad")
+                    |> extractError
+                    |> Expect.equal (Just "BAD")
+        , test "passes through Success" <|
+            \() ->
+                RD.mapError String.toUpper (Success 42)
+                    |> RD.withDefault 0
+                    |> Expect.equal 42
+        , test "passes through Loading" <|
+            \() ->
+                RD.mapError String.toUpper Loading
+                    |> RD.isLoading
+                    |> Expect.equal True
+        , test "passes through NotAsked" <|
+            \() ->
+                RD.mapError String.toUpper NotAsked
+                    |> RD.isNotAsked
+                    |> Expect.equal True
+        , test "passes through Reloading" <|
+            \() ->
+                RD.mapError String.toUpper (Reloading 42)
+                    |> RD.withDefault 0
+                    |> Expect.equal 42
+        ]
+
+
+extractError : RemoteData err a -> Maybe err
+extractError rd =
+    case rd of
+        Failure e ->
+            Just e
+
+        _ ->
+            Nothing
+
+
+andThenTests : Test
+andThenTests =
+    describe "andThen"
+        [ test "chains Success" <|
+            \() ->
+                RD.andThen (\x -> Success (x + 1)) (Success 1)
+                    |> RD.withDefault 0
+                    |> Expect.equal 2
+        , test "chains Success to Failure" <|
+            \() ->
+                RD.andThen (\_ -> Failure "err") (Success 1)
+                    |> RD.isFailure
+                    |> Expect.equal True
+        , test "Loading stays Loading" <|
+            \() ->
+                RD.andThen (\x -> Success (x + 1)) Loading
+                    |> RD.isLoading
+                    |> Expect.equal True
+        , test "NotAsked stays NotAsked" <|
+            \() ->
+                RD.andThen (\x -> Success (x + 1)) NotAsked
+                    |> RD.isNotAsked
+                    |> Expect.equal True
+        , test "Failure stays Failure" <|
+            \() ->
+                RD.andThen (\x -> Success (x + 1)) (Failure "err")
+                    |> RD.isFailure
+                    |> Expect.equal True
+        , test "Reloading becomes Loading" <|
+            \() ->
+                RD.andThen (\x -> Success (x + 1)) (Reloading 1)
+                    |> RD.isLoading
+                    |> Expect.equal True
+        ]
+
+
+map2Tests : Test
+map2Tests =
+    describe "map2"
+        [ test "combines two Success" <|
+            \() ->
+                RD.map2 (+) (Success 1) (Success 2)
+                    |> RD.withDefault 0
+                    |> Expect.equal 3
+        , test "first Loading wins" <|
+            \() ->
+                RD.map2 (+) Loading (Success 2)
+                    |> RD.isLoading
+                    |> Expect.equal True
+        , test "second Failure wins" <|
+            \() ->
+                RD.map2 (+) (Success 1) (Failure "err")
+                    |> RD.isFailure
+                    |> Expect.equal True
+        , test "first NotAsked wins" <|
+            \() ->
+                RD.map2 (+) NotAsked (Success 2)
+                    |> RD.isNotAsked
+                    |> Expect.equal True
+        , test "first Failure wins over second" <|
+            \() ->
+                RD.map2 (+) (Failure "a") (Failure "b")
+                    |> RD.isFailure
+                    |> Expect.equal True
+        ]
+
+
+map3Tests : Test
+map3Tests =
+    describe "map3"
+        [ test "combines three Success" <|
+            \() ->
+                RD.map3 (\a b c -> a + b + c) (Success 1) (Success 2) (Success 3)
+                    |> RD.withDefault 0
+                    |> Expect.equal 6
+        , test "first Loading propagates" <|
+            \() ->
+                RD.map3 (\a b c -> a + b + c) Loading (Success 2) (Success 3)
+                    |> RD.isLoading
+                    |> Expect.equal True
+        , test "middle Failure propagates" <|
+            \() ->
+                RD.map3 (\a b c -> a + b + c) (Success 1) (Failure "err") (Success 3)
+                    |> RD.isFailure
+                    |> Expect.equal True
+        , test "last NotAsked does not propagate when first is Success" <|
+            \() ->
+                RD.map3 (\a b c -> a + b + c) (Success 1) (Success 2) NotAsked
+                    |> RD.isNotAsked
+                    |> Expect.equal True
+        ]
+
+
+withDefaultTests : Test
+withDefaultTests =
+    describe "withDefault"
+        [ test "extracts Success value" <|
+            \() ->
+                RD.withDefault "default" (Success "value")
+                    |> Expect.equal "value"
+        , test "extracts Reloading value" <|
+            \() ->
+                RD.withDefault "default" (Reloading "cached")
+                    |> Expect.equal "cached"
+        , test "returns default for Loading" <|
+            \() ->
+                RD.withDefault "default" Loading
+                    |> Expect.equal "default"
+        , test "returns default for NotAsked" <|
+            \() ->
+                RD.withDefault "default" NotAsked
+                    |> Expect.equal "default"
+        , test "returns default for Failure" <|
+            \() ->
+                RD.withDefault "default" (Failure "err")
+                    |> Expect.equal "default"
+        ]
+
+
+toMaybeTests : Test
+toMaybeTests =
+    describe "toMaybe"
+        [ test "Success returns Just" <|
+            \() ->
+                RD.toMaybe (Success 42)
+                    |> Expect.equal (Just 42)
+        , test "Reloading returns Nothing" <|
+            \() ->
+                RD.toMaybe (Reloading 42)
+                    |> Expect.equal Nothing
+        , test "Loading returns Nothing" <|
+            \() ->
+                RD.toMaybe Loading
+                    |> Expect.equal Nothing
+        , test "NotAsked returns Nothing" <|
+            \() ->
+                RD.toMaybe NotAsked
+                    |> Expect.equal Nothing
+        , test "Failure returns Nothing" <|
+            \() ->
+                RD.toMaybe (Failure "err")
+                    |> Expect.equal Nothing
+        ]
+
+
+fromResultTests : Test
+fromResultTests =
+    describe "fromResult"
+        [ test "Ok becomes Success" <|
+            \() ->
+                RD.fromResult (Ok 42)
+                    |> RD.withDefault 0
+                    |> Expect.equal 42
+        , test "Err becomes Failure" <|
+            \() ->
+                RD.fromResult (Err "bad")
+                    |> RD.isFailure
+                    |> Expect.equal True
+        ]
+
+
+fromMaybeTests : Test
+fromMaybeTests =
+    describe "fromMaybe"
+        [ test "Just becomes Success" <|
+            \() ->
+                RD.fromMaybe (Just 42)
+                    |> RD.withDefault 0
+                    |> Expect.equal 42
+        , test "Nothing becomes NotAsked" <|
+            \() ->
+                RD.fromMaybe Nothing
+                    |> RD.isNotAsked
+                    |> Expect.equal True
+        ]
+
+
+getDataTests : Test
+getDataTests =
+    describe "getData"
+        [ test "Success returns Just" <|
+            \() ->
+                RD.getData (Success 42)
+                    |> Expect.equal (Just 42)
+        , test "Reloading returns Just" <|
+            \() ->
+                RD.getData (Reloading 42)
+                    |> Expect.equal (Just 42)
+        , test "Loading returns Nothing" <|
+            \() ->
+                RD.getData Loading
+                    |> Expect.equal Nothing
+        , test "NotAsked returns Nothing" <|
+            \() ->
+                RD.getData NotAsked
+                    |> Expect.equal Nothing
+        , test "Failure returns Nothing" <|
+            \() ->
+                RD.getData (Failure "err")
+                    |> Expect.equal Nothing
+        ]
+
+
+isLoadingTests : Test
+isLoadingTests =
+    describe "isLoading"
+        [ test "Loading is true" <|
+            \() ->
+                RD.isLoading Loading
+                    |> Expect.equal True
+        , test "Reloading is true" <|
+            \() ->
+                RD.isLoading (Reloading 42)
+                    |> Expect.equal True
+        , test "Success is false" <|
+            \() ->
+                RD.isLoading (Success 42)
+                    |> Expect.equal False
+        , test "NotAsked is false" <|
+            \() ->
+                RD.isLoading NotAsked
+                    |> Expect.equal False
+        , test "Failure is false" <|
+            \() ->
+                RD.isLoading (Failure "err")
+                    |> Expect.equal False
+        ]
+
+
+hasDataTests : Test
+hasDataTests =
+    describe "hasData"
+        [ test "Success has data" <|
+            \() ->
+                RD.hasData (Success 42)
+                    |> Expect.equal True
+        , test "Reloading has data" <|
+            \() ->
+                RD.hasData (Reloading 42)
+                    |> Expect.equal True
+        , test "Loading has no data" <|
+            \() ->
+                RD.hasData Loading
+                    |> Expect.equal False
+        , test "NotAsked has no data" <|
+            \() ->
+                RD.hasData NotAsked
+                    |> Expect.equal False
+        , test "Failure has no data" <|
+            \() ->
+                RD.hasData (Failure "err")
+                    |> Expect.equal False
+        ]
+
+
+isFailureTests : Test
+isFailureTests =
+    describe "isFailure"
+        [ test "Failure is true" <|
+            \() ->
+                RD.isFailure (Failure "err")
+                    |> Expect.equal True
+        , test "Success is false" <|
+            \() ->
+                RD.isFailure (Success 42)
+                    |> Expect.equal False
+        , test "Loading is false" <|
+            \() ->
+                RD.isFailure Loading
+                    |> Expect.equal False
+        ]
+
+
+isNotAskedTests : Test
+isNotAskedTests =
+    describe "isNotAsked"
+        [ test "NotAsked is true" <|
+            \() ->
+                RD.isNotAsked NotAsked
+                    |> Expect.equal True
+        , test "Success is false" <|
+            \() ->
+                RD.isNotAsked (Success 42)
+                    |> Expect.equal False
+        , test "Loading is false" <|
+            \() ->
+                RD.isNotAsked Loading
+                    |> Expect.equal False
+        ]
+
+
+isSuccessTests : Test
+isSuccessTests =
+    describe "isSuccess"
+        [ test "Success is true" <|
+            \() ->
+                RD.isSuccess (Success 42)
+                    |> Expect.equal True
+        , test "Reloading is false" <|
+            \() ->
+                RD.isSuccess (Reloading 42)
+                    |> Expect.equal False
+        , test "Loading is false" <|
+            \() ->
+                RD.isSuccess Loading
+                    |> Expect.equal False
+        , test "NotAsked is false" <|
+            \() ->
+                RD.isSuccess NotAsked
+                    |> Expect.equal False
+        , test "Failure is false" <|
+            \() ->
+                RD.isSuccess (Failure "err")
+                    |> Expect.equal False
+        ]
+
+
+mergeTests : Test
+mergeTests =
+    describe "merge"
+        [ test "first Success wins" <|
+            \() ->
+                RD.merge (Success "fresh") Loading
+                    |> RD.withDefault "none"
+                    |> Expect.equal "fresh"
+        , test "second Success wins when first has no data" <|
+            \() ->
+                RD.merge Loading (Success "stale")
+                    |> RD.withDefault "none"
+                    |> Expect.equal "stale"
+        , test "Reloading first has data" <|
+            \() ->
+                RD.merge (Reloading "cached") (Success "old")
+                    |> RD.withDefault "none"
+                    |> Expect.equal "cached"
+        , test "neither has data returns first" <|
+            \() ->
+                RD.merge Loading NotAsked
+                    |> RD.isLoading
+                    |> Expect.equal True
+        , test "Failure has no data, falls through to second" <|
+            \() ->
+                RD.merge (Failure "err") (Success "fallback")
+                    |> RD.withDefault "none"
+                    |> Expect.equal "fallback"
+        ]

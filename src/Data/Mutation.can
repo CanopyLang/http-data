@@ -1,0 +1,220 @@
+module Data.Mutation exposing
+    ( MutationId(..), MutationState(..)
+    , CacheUpdate(..)
+    , MutationConfig(..), mutation
+    , onSuccess, onError, optimistic
+    , invalidateOnSuccess
+    , setData, invalidateMatching, invalidateExact, removeQuery
+    , MutationEntry, emptyMutationEntry
+    , applyUpdates
+    )
+
+{-| Mutation execution with optimistic updates and cache invalidation.
+A mutation modifies server state and then updates or invalidates cached
+queries to keep the UI consistent.
+
+# Types
+@docs MutationId, MutationState, CacheUpdate
+
+# Configuration
+@docs MutationConfig, mutation, onSuccess, onError, optimistic
+@docs invalidateOnSuccess
+
+# Cache Update Constructors
+@docs setData, invalidateMatching, invalidateExact, removeQuery
+
+# Internal
+@docs MutationEntry, emptyMutationEntry, applyUpdates
+-}
+
+import Data.Query exposing (QueryKey(..))
+import Dict exposing (Dict)
+import Json.Decode as Decode
+import Json.Encode as Encode
+import Maybe exposing (Maybe(..))
+
+
+{-| A unique identifier for a mutation in flight.
+-}
+type MutationId
+    = MutationId String
+
+
+{-| The state of a mutation.
+
+    - `Idle` - No mutation has been started.
+    - `Mutating` - The mutation is in flight.
+    - `MutationSuccess` - The mutation succeeded with a result.
+    - `MutationFailure` - The mutation failed with an error.
+-}
+type MutationState
+    = Idle
+    | Mutating
+    | MutationSuccess Decode.Value
+    | MutationFailure Decode.Value
+
+
+{-| An instruction to update cached data after a mutation.
+-}
+type CacheUpdate
+    = SetQueryData QueryKey Encode.Value
+    | InvalidateQuery QueryKey
+    | InvalidateMatching (List String)
+    | RemoveQuery QueryKey
+
+
+{-| Configuration for a mutation. Created using `mutation` and customized
+with pipeline functions like `onSuccess` and `optimistic`.
+-}
+type MutationConfig
+    = MutationConfig
+        { onSuccessUpdates : Maybe (Decode.Value -> List CacheUpdate)
+        , onErrorUpdates : Maybe (Decode.Value -> List CacheUpdate)
+        , optimisticUpdates : Maybe (Encode.Value -> List CacheUpdate)
+        , invalidateKeys : List (List String)
+        }
+
+
+{-| Create a basic mutation configuration with no cache updates.
+-}
+mutation : MutationConfig
+mutation =
+    MutationConfig
+        { onSuccessUpdates = Nothing
+        , onErrorUpdates = Nothing
+        , optimisticUpdates = Nothing
+        , invalidateKeys = []
+        }
+
+
+{-| Set a callback for successful mutations that returns cache updates.
+The raw JSON output of the mutation is passed to the callback.
+
+    mutation
+        |> onSuccess (\output ->
+            [ invalidateMatching [ "users" ] ]
+        )
+-}
+onSuccess : (Decode.Value -> List CacheUpdate) -> MutationConfig -> MutationConfig
+onSuccess f mc =
+    case mc of
+        MutationConfig config ->
+            MutationConfig { config | onSuccessUpdates = Just f }
+
+
+{-| Set a callback for failed mutations that returns cache updates (rollback).
+-}
+onError : (Decode.Value -> List CacheUpdate) -> MutationConfig -> MutationConfig
+onError f mc =
+    case mc of
+        MutationConfig config ->
+            MutationConfig { config | onErrorUpdates = Just f }
+
+
+{-| Set an optimistic update function. Called immediately when the mutation
+fires. If the mutation fails, the onError callback reverts the cache.
+
+    mutation
+        |> optimistic (\input ->
+            [ setData (queryKey [ "todos" ]) input ]
+        )
+-}
+optimistic : (Encode.Value -> List CacheUpdate) -> MutationConfig -> MutationConfig
+optimistic f mc =
+    case mc of
+        MutationConfig config ->
+            MutationConfig { config | optimisticUpdates = Just f }
+
+
+{-| Invalidate queries matching a key prefix after the mutation succeeds.
+
+    mutation
+        |> invalidateOnSuccess [ "users" ]
+-}
+invalidateOnSuccess : List String -> MutationConfig -> MutationConfig
+invalidateOnSuccess prefix mc =
+    case mc of
+        MutationConfig config ->
+            MutationConfig { config | invalidateKeys = prefix :: config.invalidateKeys }
+
+
+{-| Create a CacheUpdate that sets data for a query key.
+
+    setData (queryKey [ "users", "123" ]) encodedUser
+-}
+setData : QueryKey -> Encode.Value -> CacheUpdate
+setData key value =
+    SetQueryData key value
+
+
+{-| Create a CacheUpdate that invalidates queries matching a prefix.
+
+    invalidateMatching [ "users" ]
+-}
+invalidateMatching : List String -> CacheUpdate
+invalidateMatching prefix =
+    InvalidateMatching prefix
+
+
+{-| Create a CacheUpdate that invalidates a single query by exact key.
+
+    invalidateExact (queryKey [ "users", "123" ])
+-}
+invalidateExact : QueryKey -> CacheUpdate
+invalidateExact key =
+    InvalidateQuery key
+
+
+{-| Create a CacheUpdate that removes a query from the cache entirely.
+
+    removeQuery (queryKey [ "users", "123" ])
+-}
+removeQuery : QueryKey -> CacheUpdate
+removeQuery key =
+    RemoveQuery key
+
+
+-- INTERNAL: Mutation entry for the cache
+
+
+{-| A mutation entry stored in the cache.
+-}
+type alias MutationEntry =
+    { state : MutationState
+    , config : MutationConfig
+    , snapshot : Maybe (Dict (List String) (Maybe Decode.Value))
+    }
+
+
+{-| Create an empty mutation entry.
+-}
+emptyMutationEntry : MutationConfig -> MutationEntry
+emptyMutationEntry config =
+    { state = Mutating
+    , config = config
+    , snapshot = Nothing
+    }
+
+
+{-| Apply a list of cache updates to a query data dict. Returns the
+updated dict and a list of key prefixes to invalidate.
+-}
+applyUpdates : List CacheUpdate -> Dict (List String) (Maybe Decode.Value) -> ( Dict (List String) (Maybe Decode.Value), List (List String) )
+applyUpdates updates queryData =
+    List.foldl applyOneUpdate ( queryData, [] ) updates
+
+
+applyOneUpdate : CacheUpdate -> ( Dict (List String) (Maybe Decode.Value), List (List String) ) -> ( Dict (List String) (Maybe Decode.Value), List (List String) )
+applyOneUpdate upd ( queryData, invalidations ) =
+    case upd of
+        SetQueryData key value ->
+            ( Dict.insert (Data.Query.queryKeyToList key) (Just value) queryData, invalidations )
+
+        InvalidateQuery key ->
+            ( queryData, Data.Query.queryKeyToList key :: invalidations )
+
+        InvalidateMatching prefix ->
+            ( queryData, prefix :: invalidations )
+
+        RemoveQuery key ->
+            ( Dict.remove (Data.Query.queryKeyToList key) queryData, invalidations )
