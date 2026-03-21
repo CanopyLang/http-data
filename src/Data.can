@@ -44,12 +44,14 @@ reading from the cache.
 @docs keyMatchesPrefix
 -}
 
+import Browser.Events as Events
 import Data.Mutation as Mutation exposing (CacheUpdate(..), MutationConfig(..), MutationEntry, MutationId(..), MutationState(..))
 import Data.Query as Query exposing (CacheEntry, FetchStatus(..), QueryConfig(..), QueryKey(..))
 import Data.RemoteData as RemoteData exposing (RemoteData(..))
 import Dict exposing (Dict)
 import Json.Decode as Decode
 import Json.Encode as Encode
+import List
 import Maybe exposing (Maybe(..))
 import Platform.Cmd as Cmd exposing (Cmd)
 import Platform.Sub as Sub exposing (Sub)
@@ -81,6 +83,8 @@ type Msg
     | RetryQuery (List String)
     | GarbageCollect Float
     | RefetchTick Float
+    | RefetchOnFocus
+    | RefetchOnReconnect
     | MutationSucceeded String Decode.Value
     | MutationFailed String Decode.Value
     | NoOp
@@ -124,7 +128,7 @@ fetch key config fetchTask decoder cache =
                 Just entry ->
                     let
                         updatedEntry =
-                            { entry | subscribers = entry.subscribers + 1 }
+                            { entry | subscribers = entry.subscribers + 1, fetchTask = Just fetchTask }
 
                         updatedCache =
                             Cache { internal | queries = Dict.insert keyList updatedEntry internal.queries }
@@ -147,7 +151,7 @@ fetch key config fetchTask decoder cache =
                             Query.emptyCacheEntry config
 
                         fetchingEntry =
-                            { newEntry | status = Fetching }
+                            { newEntry | status = Fetching, fetchTask = Just fetchTask }
 
                         updatedCache =
                             Cache { internal | queries = Dict.insert keyList fetchingEntry internal.queries }
@@ -282,6 +286,7 @@ setQueryData key value now cache =
                             , reconnect = True
                             , interval = Nothing
                             , isEnabled = True
+                            , fetchTask = Nothing
                             }
                     in
                     Cache { internal | queries = Dict.insert keyList newEntry internal.queries }
@@ -361,7 +366,7 @@ prefetch key config fetchTask cache =
                             ( cache, Cmd.none )
 
                         _ ->
-                            ( Cache { internal | queries = Dict.insert keyList { entry | status = Fetching } internal.queries }
+                            ( Cache { internal | queries = Dict.insert keyList { entry | status = Fetching, fetchTask = Just fetchTask } internal.queries }
                             , makeQueryCmd keyList fetchTask
                             )
 
@@ -371,7 +376,7 @@ prefetch key config fetchTask cache =
                             Query.emptyCacheEntry config
 
                         fetchingEntry =
-                            { newEntry | status = Fetching, subscribers = 0 }
+                            { newEntry | status = Fetching, subscribers = 0, fetchTask = Just fetchTask }
                     in
                     ( Cache { internal | queries = Dict.insert keyList fetchingEntry internal.queries }
                     , makeQueryCmd keyList fetchTask
@@ -506,13 +511,19 @@ update msg cache =
             handleFetchFailed keyList errorValue cache
 
         RetryQuery keyList ->
-            ( cache, Cmd.none )
+            handleRetryQuery keyList cache
 
         GarbageCollect now ->
             ( garbageCollect now cache, Cmd.none )
 
-        RefetchTick _ ->
-            ( cache, Cmd.none )
+        RefetchTick intervalMs ->
+            handleRefetchTick intervalMs cache
+
+        RefetchOnFocus ->
+            handleRefetchConditional .windowFocus cache
+
+        RefetchOnReconnect ->
+            handleRefetchConditional .reconnect cache
 
         MutationSucceeded id value ->
             handleMutationSuccess id value cache
@@ -568,6 +579,119 @@ handleFetchFailed keyList _ cache =
                     )
 
 
+handleRetryQuery : List String -> Cache -> ( Cache, Cmd Msg )
+handleRetryQuery keyList cache =
+    case cache of
+        Cache internal ->
+            case Dict.get keyList internal.queries of
+                Nothing ->
+                    ( cache, Cmd.none )
+
+                Just entry ->
+                    case entry.fetchTask of
+                        Nothing ->
+                            ( cache, Cmd.none )
+
+                        Just task ->
+                            let
+                                maxAttempts =
+                                    case entry.retryConfig of
+                                        Query.RetryConfig cfg ->
+                                            cfg.maxAttempts
+                            in
+                            if entry.retryCount >= maxAttempts then
+                                ( cache, Cmd.none )
+
+                            else
+                                let
+                                    fetchingEntry =
+                                        { entry | status = Fetching }
+
+                                    updatedCache =
+                                        Cache { internal | queries = Dict.insert keyList fetchingEntry internal.queries }
+                                in
+                                ( updatedCache, makeQueryCmd keyList task )
+
+
+handleRefetchTick : Float -> Cache -> ( Cache, Cmd Msg )
+handleRefetchTick intervalMs cache =
+    case cache of
+        Cache internal ->
+            let
+                matches =
+                    Dict.toList internal.queries
+                        |> List.filterMap
+                            (\( keyList, entry ) ->
+                                case entry.interval of
+                                    Nothing ->
+                                        Nothing
+
+                                    Just ms ->
+                                        if ms == intervalMs && entry.subscribers > 0 && entry.isEnabled then
+                                            case entry.fetchTask of
+                                                Just task ->
+                                                    Just ( keyList, task, { entry | status = Fetching } )
+
+                                                Nothing ->
+                                                    Nothing
+
+                                        else
+                                            Nothing
+                            )
+
+                updatedQueries =
+                    List.foldl
+                        (\( keyList, _, fetchingEntry ) qs ->
+                            Dict.insert keyList fetchingEntry qs
+                        )
+                        internal.queries
+                        matches
+
+                cmds =
+                    List.map (\( keyList, task, _ ) -> makeQueryCmd keyList task) matches
+            in
+            ( Cache { internal | queries = updatedQueries }
+            , Cmd.batch cmds
+            )
+
+
+handleRefetchConditional : (CacheEntry -> Bool) -> Cache -> ( Cache, Cmd Msg )
+handleRefetchConditional shouldRefetch cache =
+    case cache of
+        Cache internal ->
+            let
+                matches =
+                    Dict.toList internal.queries
+                        |> List.filterMap
+                            (\( keyList, entry ) ->
+                                if shouldRefetch entry && entry.subscribers > 0 && entry.isEnabled then
+                                    case entry.fetchTask of
+                                        Just task ->
+                                            Just ( keyList, task, { entry | status = Fetching } )
+
+                                        Nothing ->
+                                            Nothing
+
+                                else
+                                    Nothing
+                            )
+
+                updatedQueries =
+                    List.foldl
+                        (\( keyList, _, fetchingEntry ) qs ->
+                            Dict.insert keyList fetchingEntry qs
+                        )
+                        internal.queries
+                        matches
+
+                cmds =
+                    List.map (\( keyList, task, _ ) -> makeQueryCmd keyList task) matches
+            in
+            ( Cache { internal | queries = updatedQueries }
+            , Cmd.batch cmds
+            )
+
+
 scheduleRetry : Query.RetryConfig -> Int -> List String -> Cmd Msg
 scheduleRetry retryConfig currentCount keyList =
     case retryConfig of
@@ -606,14 +730,69 @@ isGcCandidate now entry =
             (now - fetchedAt) > entry.gcTimeMs
 
 
-{-| Subscriptions needed by the data system. Includes a garbage collection
-timer that runs every 60 seconds.
+{-| Subscriptions needed by the data system. Wires up garbage collection,
+polling intervals, window focus refetching, and network reconnect refetching.
 
     Data.subscriptions model.cache |> Sub.map DataMsg
 -}
 subscriptions : Cache -> Sub Msg
 subscriptions cache =
-    Time.every 60000 (\posix -> GarbageCollect (toFloat (Time.posixToMillis posix)))
+    case cache of
+        Cache internal ->
+            let
+                entries =
+                    Dict.values internal.queries
+
+                gcSub =
+                    Time.every 60000 (\posix -> GarbageCollect (toFloat (Time.posixToMillis posix)))
+
+                hasFocusQuery =
+                    List.any (\e -> e.windowFocus && e.subscribers > 0) entries
+
+                hasReconnectQuery =
+                    List.any (\e -> e.reconnect && e.subscribers > 0) entries
+
+                focusSub =
+                    if hasFocusQuery then
+                        Events.onVisibilityChange
+                            (\v ->
+                                case v of
+                                    Events.Visible ->
+                                        RefetchOnFocus
+
+                                    Events.Hidden ->
+                                        NoOp
+                            )
+
+                    else
+                        Sub.none
+
+                reconnectSub =
+                    if hasReconnectQuery then
+                        Events.onOnline RefetchOnReconnect
+
+                    else
+                        Sub.none
+
+                intervalSubs =
+                    entries
+                        |> List.filterMap
+                            (\e ->
+                                case e.interval of
+                                    Nothing ->
+                                        Nothing
+
+                                    Just ms ->
+                                        if e.subscribers > 0 then
+                                            Just ms
+
+                                        else
+                                            Nothing
+                            )
+                        |> List.unique
+                        |> List.map (\ms -> Time.every ms (\_ -> RefetchTick ms))
+            in
+            Sub.batch ([ gcSub, focusSub, reconnectSub ] ++ intervalSubs)
 
 
 -- MUTATIONS

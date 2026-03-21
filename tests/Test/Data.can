@@ -1179,6 +1179,7 @@ injectEntryWithSubscribers key info subs cache =
                     , reconnect = True
                     , interval = Nothing
                     , isEnabled = True
+                    , fetchTask = Nothing
                     }
             in
             Cache { internal | queries = Dict.insert key entry internal.queries }

@@ -30,6 +30,7 @@ when it becomes stale, and when it should be refetched.
 
 import Json.Decode as Decode
 import Maybe exposing (Maybe(..))
+import Task exposing (Task)
 
 
 {-| A unique identifier for a cached query. Queries with the same key share
@@ -259,6 +260,10 @@ type FetchStatus
 
 
 {-| A cache entry storing query data and metadata.
+
+The `fetchTask` field stores the original task so the retry handler can
+re-execute it without requiring the application to re-register the query.
+It is `Nothing` for entries created via `setQueryData` (manual population).
 -}
 type alias CacheEntry =
     { data : Maybe Decode.Value
@@ -273,10 +278,13 @@ type alias CacheEntry =
     , reconnect : Bool
     , interval : Maybe Float
     , isEnabled : Bool
+    , fetchTask : Maybe (Task Never Decode.Value)
     }
 
 
 {-| Create an empty cache entry from a query config.
+The `fetchTask` field is initialised to `Nothing` and must be set by
+the caller (`fetch`/`prefetch`) immediately after construction.
 -}
 emptyCacheEntry : QueryConfig -> CacheEntry
 emptyCacheEntry qc =
@@ -294,6 +302,7 @@ emptyCacheEntry qc =
             , reconnect = config.reconnect
             , interval = config.interval
             , isEnabled = config.isEnabled
+            , fetchTask = Nothing
             }
 
 
